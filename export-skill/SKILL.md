@@ -60,7 +60,7 @@ python /skills/weekly-skill/scripts/export_artwork.py <要求.json> <作图脚�
 3. **读作图脚本**：确认 `make_figure()` 存在，返回 matplotlib Figure；记录其内容（标题、轴、图例、字体）。
 4. **导出**：在 Bash 里实际运行 `python /skills/weekly-skill/scripts/export_artwork.py <要求.json> <作图脚本.py> /app/output`，按规范导出（尺寸/分辨率/颜色模式/压缩/字体/透明度/线宽全部按配置设置）。脚本把结果 JSON 打到 stdout。
 5. **实测检查**：脚本对真实导出文件逐项实测（见「实测项」），并把 `preflight.json` 写到 `/app/output/`（每项 required/measured/pass + all_pass）。
-6. **写 result.json**：读 `/input/case.json` 的 `case_id` 与 `output_contract`，把脚本 stdout 的 JSON 结果 + 导出的文件路径 + preflight 路径整理进 `/app/output/result.json`（字段见「输出契约」）。**无论脚本成功或失败，都必须写出 result.json**：成功写 success，失败写 partial + status_reason，绝不因为脚本报错就不写 result.json。
+6. **写 result.json**：脚本已**自动把 `/app/output/result.json` 写好**（含 case_id、status、exported、preflight、evidence 等）。若脚本因读不到 `/input/case.json` 而 `case_id` 为空，只补填 `case_id`（从 `/input/case.json` 复制）即可，**不要改动脚本实测出的 preflight/measured 数值**。脚本失败时 result.json 会写成 `status=partial` + `status_reason`，如实保留，不编造。
 
 ## 实测项（preflight 必须真实实测）
 
@@ -106,16 +106,11 @@ python /skills/weekly-skill/scripts/export_artwork.py <要求.json> <作图脚�
 
 ```bash
 # 1. 读输入，拿到要求.json 与作图脚本路径（来自 /input/case.json 的材料清单）
-# 2. 实际执行导出脚本：
+# 2. 实际执行导出脚本（脚本会自动写 /app/output/result.json + preflight.json + 图文件）：
 python /skills/weekly-skill/scripts/export_artwork.py /input/requirements.json /input/make_fig.py /app/output
 # 3. 脚本 stdout 示意（节选）：
-# {"status":"success","exported_file":"/app/output/fig.tiff","preflight":{"all_pass":true,
-#   "items":[{"metric":"format","required":"tiff","measured":"tiff","pass":true},
-#            {"metric":"dpi","required":300,"measured":300,"pass":true}, ...]}}
-# 4. 据此写 /app/output/result.json（case_id 取自 /input/case.json）：
-# {"case_id":"<case.json 的 case_id>","status":"success",
-#  "exported":{"file":"/app/output/fig.tiff","format":"TIFF"},
-#  "preflight":{"path":"/app/output/preflight.json","all_pass":true, ...}}
+# {"status":"success","exported_file":"/app/output/fig.tiff","preflight":{"all_pass":true, ...}}
+# 4. 若 result.json 的 case_id 为空，从 /input/case.json 复制 case_id 补上即可（不改实测值）
 ```
 
 （以上为示意，正式案例按 `/input/case.json` 的 `output_contract` 与材料路径执行。）

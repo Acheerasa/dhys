@@ -364,14 +364,28 @@ def _close(a, b, tol=0.05):
         return None
 
 
+def _read_case_id():
+    """从 /input/case.json 读 case_id（Harbor 运行时约定）。"""
+    for p in ("/input/case.json", "/app/input/case.json"):
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    return json.load(fh).get("case_id")
+            except Exception:
+                pass
+    return None
+
+
 def main(argv=None):
     _utf8_stdio()
     ap = argparse.ArgumentParser(description="规范导出科研图稿并做 preflight 检查")
     ap.add_argument("requirements")
     ap.add_argument("make_figure_script")
     ap.add_argument("output_dir")
+    ap.add_argument("--case-id", default=None, help="case_id（缺省时自动读 /input/case.json）")
     args = ap.parse_args(argv)
 
+    case_id = args.case_id or _read_case_id()
     out = {}
     try:
         with open(args.requirements, encoding="utf-8") as fh:
@@ -392,7 +406,8 @@ def main(argv=None):
                "matplotlib_available": True, "pillow_available": _HAVE_PIL}
     except Exception as e:
         out = {"status": "partial", "status_reason": str(e),
-               "matplotlib_available": _HAVE_MPL, "pillow_available": _HAVE_PIL}
+               "matplotlib_available": _HAVE_MPL, "pillow_available": _HAVE_PIL,
+               "preflight": {"all_pass": False, "items": [], "status_reason": str(e)}}
 
     # 写 preflight.json（无论成败，能写多少写多少）
     preflight_path = os.path.join(args.output_dir, "preflight.json")
@@ -400,6 +415,32 @@ def main(argv=None):
     with open(preflight_path, "w", encoding="utf-8") as fh:
         json.dump(out.get("preflight", {"all_pass": False, "items": [], "status_reason": out.get("status_reason")}),
                   fh, ensure_ascii=False, indent=2)
+
+    # 写 result.json（脚本直接产出，保证 result 来自真实执行，非二次编造）
+    result = {
+        "case_id": case_id,
+        "status": out.get("status"),
+    }
+    if out.get("status") != "success":
+        result["status_reason"] = out.get("status_reason")
+    if out.get("exported_file"):
+        result["exported"] = {
+            "file": out["exported_file"],
+            "format": out.get("format"),
+            "size_bytes": out.get("measured", {}).get("size_bytes"),
+        }
+    if out.get("preflight") is not None:
+        result["preflight"] = {"path": preflight_path, **out["preflight"]}
+    result["evidence"] = [
+        {"claim": f"导出 {out.get('format')} 并实测文件属性", "source": "export_artwork.py 真实执行"}
+    ]
+    result["uncertainty"] = out.get("measured", {}).get("unreported") or []
+    result["unreported"] = []
+    result["conflicts"] = []
+    result["change_log"] = []
+    result_path = os.path.join(args.output_dir, "result.json")
+    with open(result_path, "w", encoding="utf-8") as fh:
+        json.dump(result, fh, ensure_ascii=False, indent=2)
 
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0 if out.get("status") == "success" else 1
