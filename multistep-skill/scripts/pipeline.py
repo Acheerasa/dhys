@@ -195,6 +195,45 @@ def report_backfill(template, data):
     return re.sub(r"\{\{\s*([\w.\-]+)\s*\}\}", repl, template)
 
 
+def _read_case_id():
+    import os, json as _json
+    for p in ("/input/case.json", "/app/input/case.json"):
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    return _json.load(fh).get("case_id")
+            except Exception:
+                pass
+    return None
+
+
+def _write_result_json(result, out_dir, case_id=None):
+    """把脚本的真实输出写进 result.json，保证 result 来自真实执行。"""
+    import os, json as _json
+    rid = case_id or _read_case_id()
+    res = {"case_id": rid}
+    if isinstance(result, dict):
+        res.update(result)
+    else:
+        res["output"] = result
+    res.setdefault("status", "success")
+    if res.get("status") != "success" and "status_reason" not in res:
+        res["status_reason"] = res.get("status_reason") or res.get("error") or ""
+    p = os.path.join(out_dir, "result.json")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            _json.dump(res, fh, ensure_ascii=False, indent=2)
+    except Exception:
+        try:
+            p = os.path.join(os.getcwd(), "result.json")
+            with open(p, "w", encoding="utf-8") as fh:
+                _json.dump(res, fh, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+    return p
+
+
 def main(argv=None):
     _utf8_stdio()
     ap = argparse.ArgumentParser(description="multistep-data-analysis orchestration helper")
@@ -230,26 +269,33 @@ def main(argv=None):
             with open(args.out, "w", encoding="utf-8") as fh:
                 fh.write(s)
 
+    result = None
     if args.cmd == "read-data":
         if args.file.endswith(".json"):
-            emit(load(args.file))
+            result = load(args.file)
         elif args.file.endswith((".db", ".sqlite", ".sqlite3")):
-            emit(read_db(args.file, args.table, args.query))
+            result = read_db(args.file, args.table, args.query)
         else:
-            emit(read_csv(args.file))
+            result = read_csv(args.file)
+        emit(result)
     elif args.cmd == "field-align":
-        emit(field_align(load(args.json)))
+        result = field_align(load(args.json))
+        emit(result)
     elif args.cmd == "profile":
-        emit(profile(load(args.json)))
+        result = profile(load(args.json))
+        emit(result)
     elif args.cmd == "checkpoint":
-        emit(save_checkpoint(args.stage, load(args.data), args.dir, json.loads(args.meta) if args.meta else None))
+        result = save_checkpoint(args.stage, load(args.data), args.dir, json.loads(args.meta) if args.meta else None)
+        emit(result)
     elif args.cmd == "report":
         with open(args.template, encoding="utf-8") as fh:
             tpl = fh.read()
         filled = report_backfill(tpl, load(args.data))
         with open(args.out, "w", encoding="utf-8") as fh:
             fh.write(filled)
-        print(json.dumps({"out": args.out, "filled": True}, ensure_ascii=False))
+        result = {"out": args.out, "filled": True}
+        print(json.dumps(result, ensure_ascii=False))
+    _write_result_json(result or {}, args.dir if args.cmd == "checkpoint" else "/app/output")
     return 0
 
 

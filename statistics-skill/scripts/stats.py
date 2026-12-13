@@ -223,6 +223,109 @@ def _t_critical(df, level=0.95):
     return table[min(table, key=lambda k: abs(k - df))]
 
 
+def _norm_cdf(z):
+    """标准正态 CDF（Abramowitz-Stegun erf 近似）。"""
+    t = 1.0 / (1.0 + 0.2316419 * abs(z))
+    d = 0.3989422804014327 * math.exp(-z * z / 2.0)
+    p = 1.0 - d * t * (0.319381530 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))))
+    return p if z >= 0 else 1.0 - p
+
+
+def _betacf(a, b, x):
+    MAXIT, EPS, FPMIN = 200, 3e-7, 1e-300
+    qab = a + b; qap = a + 1.0; qam = a - 1.0
+    c = 1.0; d = 1.0 - qab * x / qap
+    if abs(d) < FPMIN: d = FPMIN
+    d = 1.0 / d; h = d
+    for m in range(1, MAXIT + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < FPMIN: d = FPMIN
+        c = 1.0 + aa / c
+        if abs(c) < FPMIN: c = FPMIN
+        d = 1.0 / d; h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < FPMIN: d = FPMIN
+        c = 1.0 + aa / c
+        if abs(c) < FPMIN: c = FPMIN
+        d = 1.0 / d; dele = d * c; h *= dele
+        if abs(dele - 1.0) < EPS: break
+    return h
+
+
+def _betai(a, b, x):
+    """正则化不完全 beta 函数 I_x(a,b)。"""
+    if x <= 0.0: return 0.0
+    if x >= 1.0: return 1.0
+    lnb = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1 - x)
+    bt = math.exp(lnb)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _t_cdf(t, df):
+    if df <= 0:
+        return _norm_cdf(t)
+    x = df / (df + t * t)
+    ib = _betai(df / 2.0, 0.5, x)
+    return 0.5 * ib if t <= 0 else 1.0 - 0.5 * ib
+
+
+def _t_pvalue(t, df):
+    return 2.0 * (1.0 - _t_cdf(abs(t), df))
+
+
+def _chisq_pvalue(chi2, df):
+    """Wilson-Hilferty 近似（df>=1）。"""
+    if df <= 0 or chi2 <= 0:
+        return 1.0
+    z = ((chi2 / df) ** (1.0 / 3.0) - (1.0 - 2.0 / (9.0 * df))) / math.sqrt(2.0 / (9.0 * df))
+    return 2.0 * (1.0 - _norm_cdf(abs(z))) if z >= 0 else 1.0
+
+
+def _f_pvalue(F, df1, df2):
+    """F 分布 p 值（经不完全 beta）。"""
+    if F <= 0 or df1 <= 0 or df2 <= 0:
+        return 1.0
+    x = df1 * F / (df1 * F + df2)
+    return _betai(df2 / 2.0, df1 / 2.0, x)
+
+
+def _mannwhitney_pvalue(U, n1, n2):
+    """Mann-Whitney U 双侧 p 值（正态近似，含连续性校正）。"""
+    mu = n1 * n2 / 2.0
+    sd = math.sqrt(n1 * n2 * (n1 + n2 + 1) / 12.0)
+    if sd == 0:
+        return 1.0
+    z = (U - mu) / sd
+    return 2.0 * (1.0 - _norm_cdf(abs(z)))
+
+
+def _mann_whitney_u(x1, x2):
+    """纯标准库 Mann-Whitney U（并列取平均秩），返回 (U, n1, n2)。"""
+    combined = [(float(v), 0) for v in x1] + [(float(v), 1) for v in x2]
+    combined.sort(key=lambda p: p[0])
+    n = len(combined)
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and combined[j + 1][0] == combined[i][0]:
+            j += 1
+        avg = (i + j) / 2.0 + 1.0  # 1-based 平均秩
+        for k in range(i, j + 1):
+            ranks[k] = avg
+        i = j + 1
+    n1 = len(x1)
+    r1 = sum(ranks[k] for k in range(n) if combined[k][1] == 0)
+    U1 = r1 - n1 * (n1 + 1) / 2.0
+    U2 = n1 * (n - n1) - U1
+    return min(U1, U2), n1, n - n1
+
+
 def magnitude_d(d):
     a = abs(d)
     return "small" if a < 0.5 else ("medium" if a < 0.8 else "large")
@@ -251,7 +354,9 @@ def two_group_compare(x1, x2, paired=False):
             out["test"] = "paired t(近似,scipy缺失)"
             dmean = mean(diffs); s = sd(diffs) or 1.0
             t = dmean / (s / math.sqrt(n1))
-            out["statistic"] = t; out["df"] = n1 - 1; out["p"] = None; out["method_note"] = "scipy unavailable"
+            out["statistic"] = round(t, 4); out["df"] = n1 - 1
+            out["p"] = round(_t_pvalue(t, n1 - 1), 6)
+            out["method_note"] = "scipy unavailable; stdlib t approx"
         d = mean(diffs) / (sd(diffs) or 1.0)
         out["effect_size"] = {"type": "Cohen's dz", "value": round(d, 4), "magnitude": magnitude_d(d)}
         return out
@@ -276,10 +381,23 @@ def two_group_compare(x1, x2, paired=False):
             except Exception:
                 out["test"] = "Mann-Whitney U(不可用)"; out["p"] = None
     else:
-        out["test"] = "两样本 t(近似,scipy缺失)"
-        sp = math.sqrt(((n1 - 1) * variance(x1) + (n2 - 1) * variance(x2)) / (n1 + n2 - 2))
-        t = (mean(x1) - mean(x2)) / (sp * math.sqrt(1 / n1 + 1 / n2))
-        out["statistic"] = t; out["df"] = n1 + n2 - 2; out["p"] = None; out["method_note"] = "scipy unavailable"
+        if normal:
+            if equal_var:
+                sp = math.sqrt(((n1 - 1) * variance(x1) + (n2 - 1) * variance(x2)) / (n1 + n2 - 2))
+                t = (mean(x1) - mean(x2)) / (sp * math.sqrt(1 / n1 + 1 / n2))
+                out["test"] = "Student's t(近似)"; out["statistic"] = round(t, 4); out["df"] = n1 + n2 - 2
+                out["p"] = round(_t_pvalue(t, n1 + n2 - 2), 6)
+            else:
+                s1, s2 = variance(x1), variance(x2)
+                t = (mean(x1) - mean(x2)) / math.sqrt(s1 / n1 + s2 / n2)
+                dfw = _welch_df(x1, x2) or (n1 + n2 - 2)
+                out["test"] = "Welch's t(近似)"; out["statistic"] = round(t, 4); out["df"] = round(dfw, 2)
+                out["p"] = round(_t_pvalue(t, dfw), 6)
+        else:
+            U, nn1, nn2 = _mann_whitney_u(x1, x2)
+            out["test"] = "Mann-Whitney U(近似)"; out["statistic"] = round(U, 4)
+            out["p"] = round(_mannwhitney_pvalue(U, nn1, nn2), 6)
+        out["method_note"] = "scipy unavailable; stdlib approx"
 
     d = cohens_d(x1, x2)
     g = hedges_g(x1, x2)
@@ -304,6 +422,41 @@ def _welch_df(x1, x2):
     return num / den if den else None
 
 
+def _kruskal_h(groups):
+    """纯标准库 Kruskal-Wallis H（并列取平均秩，含 tie 校正）。"""
+    allv = [(float(v), gi) for gi, g in enumerate(groups) for v in g]
+    allv.sort(key=lambda p: p[0])
+    n = len(allv)
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and allv[j + 1][0] == allv[i][0]:
+            j += 1
+        avg = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            ranks[k] = avg
+        i = j + 1
+    R = [0.0] * len(groups)
+    ni = [0] * len(groups)
+    for k in range(n):
+        gi = allv[k][1]
+        R[gi] += ranks[k]
+        ni[gi] += 1
+    H_uncorr = 12.0 / (n * (n + 1)) * sum(R[g] ** 2 / ni[g] for g in range(len(groups))) - 3.0 * (n + 1)
+    tie_corr = 1.0
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and allv[j + 1][0] == allv[i][0]:
+            j += 1
+        t = j - i + 1
+        if t > 1:
+            tie_corr -= (t ** 3 - t) / (n ** 3 - n)
+        i = j + 1
+    return H_uncorr / tie_corr if tie_corr > 0 else H_uncorr
+
+
 def multi_group_compare(groups):
     out = {}
     sh = [shapiro_test(g) for g in groups]
@@ -323,7 +476,22 @@ def multi_group_compare(groups):
             except Exception:
                 out["test"] = "Kruskal-Wallis(不可用)"; out["p"] = None
     else:
-        out["test"] = "ANOVA(近似,scipy缺失)"; out["p"] = None; out["method_note"] = "scipy unavailable"
+        if normal and equal_var:
+            k = len(groups)
+            allv = [v for g in groups for v in g]
+            grand = mean(allv)
+            ss_between = sum(len(g) * (mean(g) - grand) ** 2 for g in groups)
+            ss_within = sum((v - mean(g)) ** 2 for g in groups for v in g)
+            df1 = k - 1; df2 = len(allv) - k
+            F = (ss_between / df1) / (ss_within / df2) if ss_within > 0 else None
+            out["test"] = "one-way ANOVA(近似)"; out["statistic"] = round(F, 4) if F is not None else None
+            out["p"] = round(_f_pvalue(F, df1, df2), 6) if F is not None else None
+        else:
+            k = len(groups)
+            H = _kruskal_h(groups)
+            out["test"] = "Kruskal-Wallis(近似)"; out["statistic"] = round(H, 4)
+            out["p"] = round(_chisq_pvalue(H, k - 1), 6)
+        out["method_note"] = "scipy unavailable; stdlib approx"
 
     # eta-squared
     allv = [v for g in groups for v in g]
@@ -357,12 +525,55 @@ def categorical_test(a, b):
             except Exception:
                 pass
     else:
-        out["test"] = "chi-square(不可用)"; out["p"] = None; out["method_note"] = "scipy unavailable"
+        row_sums = [sum(r) for r in table]
+        col_sums = [sum(table[i][j] for i in range(len(cats))) for j in range(len(cats))]
+        chi2 = 0.0
+        for i in range(len(cats)):
+            for j in range(len(cats)):
+                e = row_sums[i] * col_sums[j] / n if n else 0
+                if e > 0:
+                    chi2 += (table[i][j] - e) ** 2 / e
+        df = (len(cats) - 1) * (len(cats) - 1)
+        out["test"] = "chi-square(近似)"; out["statistic"] = round(chi2, 4); out["df"] = df
+        out["p"] = round(_chisq_pvalue(chi2, df), 6) if df > 0 else None
+        out["method_note"] = "scipy unavailable; stdlib approx"
     r, c = len(cats), len(cats)
     v = math.sqrt((out.get("statistic") or 0) / (n * min(r - 1, c - 1))) if n and min(r - 1, c - 1) > 0 else None
     out["effect_size"] = {"type": "Cramér's V", "value": round(v, 4) if v is not None else None,
                           "magnitude": "small" if v and v < 0.3 else ("medium" if v and v < 0.5 else "large")}
     return out
+
+
+def _rank_avg(vals):
+    """返回平均秩列表（并列取平均秩）。"""
+    order = sorted(range(len(vals)), key=lambda i: vals[i])
+    ranks = [0.0] * len(vals)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and vals[order[j + 1]] == vals[order[i]]:
+            j += 1
+        avg = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            ranks[order[k]] = avg
+        i = j + 1
+    return ranks
+
+
+def _pearson_r(x, y):
+    mx, my = mean(x), mean(y)
+    num = sum((a - mx) * (b - my) for a, b in zip(x, y))
+    den = math.sqrt(sum((a - mx) ** 2 for a in x) * sum((b - my) ** 2 for b in y))
+    return num / den if den else None
+
+
+def _corr_pvalue(r, n):
+    if r is None or n <= 2:
+        return None
+    if abs(r) >= 1.0:
+        return 0.0  # 完全相关，p≈0
+    t = r * math.sqrt((n - 2) / (1 - r * r))
+    return _t_pvalue(t, n - 2)
 
 
 def correlate(xs, ys, method="pearson"):
@@ -375,12 +586,17 @@ def correlate(xs, ys, method="pearson"):
         else:
             rho, p = st.pearsonr(x, y)
         return {"method": method, "r": float(rho), "p": float(p), "n": n}
-    # stdlib fallback for pearson
-    mx, my = mean(x), mean(y)
-    num = sum((a - mx) * (b - my) for a, b in zip(x, y))
-    den = math.sqrt(sum((a - mx) ** 2 for a in x) * sum((b - my) ** 2 for b in y))
-    r = num / den if den else None
-    return {"method": method, "r": round(r, 6) if r is not None else None, "p": None, "n": n, "method_note": "scipy unavailable"}
+    # stdlib fallback
+    if method == "spearman":
+        rx, ry = _rank_avg(x), _rank_avg(y)
+        r = _pearson_r(rx, ry)
+        p = _corr_pvalue(r, n)
+        return {"method": "spearman", "r": round(r, 6) if r is not None else None,
+                "p": round(p, 6) if p is not None else None, "n": n, "method_note": "scipy unavailable; stdlib rank approx"}
+    r = _pearson_r(x, y)
+    p = _corr_pvalue(r, n)
+    return {"method": "pearson", "r": round(r, 6) if r is not None else None,
+            "p": round(p, 6) if p is not None else None, "n": n, "method_note": "scipy unavailable; stdlib t approx"}
 
 
 # ---------------- data loading ----------------
@@ -435,6 +651,45 @@ def load_json(path):
         return json.load(fh)
 
 
+def _read_case_id():
+    import os, json as _json
+    for p in ("/input/case.json", "/app/input/case.json"):
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    return _json.load(fh).get("case_id")
+            except Exception:
+                pass
+    return None
+
+
+def _write_result_json(result, out_dir, case_id=None):
+    """把脚本的真实输出写进 result.json，保证 result 来自真实执行。"""
+    import os, json as _json
+    rid = case_id or _read_case_id()
+    res = {"case_id": rid}
+    if isinstance(result, dict):
+        res.update(result)
+    else:
+        res["output"] = result
+    res.setdefault("status", "success")
+    if res.get("status") != "success" and "status_reason" not in res:
+        res["status_reason"] = res.get("status_reason") or res.get("error") or ""
+    p = os.path.join(out_dir, "result.json")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            _json.dump(res, fh, ensure_ascii=False, indent=2)
+    except Exception:
+        try:
+            p = os.path.join(os.getcwd(), "result.json")
+            with open(p, "w", encoding="utf-8") as fh:
+                _json.dump(res, fh, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+    return p
+
+
 def main(argv=None):
     _utf8_stdio()
     ap = argparse.ArgumentParser(description="Deterministic statistical-analysis helper.")
@@ -471,15 +726,18 @@ def main(argv=None):
             with open(args.out, "w", encoding="utf-8") as fh:
                 fh.write(s)
 
+    result = None
     if args.cmd == "read-db":
-        emit(read_db(args.db, args.table, args.query))
+        result = read_db(args.db, args.table, args.query)
+        emit(result)
     elif args.cmd == "read-table":
-        d = load_json(args.file) if args.file.endswith(".json") else read_csv(args.file)
-        emit(d)
+        result = load_json(args.file) if args.file.endswith(".json") else read_csv(args.file)
+        emit(result)
     elif args.cmd == "describe":
         d = load_json(args.json)
         res = {col: describe_column(vals) for col, vals in d["columns"].items()}
-        emit({"descriptive_stats": res, "meta": d.get("meta", {}), "scipy_available": _HAVE_SCIPY})
+        result = {"descriptive_stats": res, "meta": d.get("meta", {}), "scipy_available": _HAVE_SCIPY}
+        emit(result)
     elif args.cmd == "compare":
         d = load_json(args.json)
         cols = d["columns"]
@@ -501,13 +759,17 @@ def main(argv=None):
         else:
             res = {"error": "need >=2 groups"}
         res["scipy_available"] = _HAVE_SCIPY
+        result = res
         emit(res)
     elif args.cmd == "correlate":
         d = load_json(args.json)
-        emit(correlate(d["columns"][args.x], d["columns"][args.y], args.method))
+        result = correlate(d["columns"][args.x], d["columns"][args.y], args.method)
+        emit(result)
     elif args.cmd == "categorical":
         d = load_json(args.json)
-        emit(categorical_test(d["columns"][args.col1], d["columns"][args.col2]))
+        result = categorical_test(d["columns"][args.col1], d["columns"][args.col2])
+        emit(result)
+    _write_result_json(result or {}, "/app/output")
     return 0
 
 

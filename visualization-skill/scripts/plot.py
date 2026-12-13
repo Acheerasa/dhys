@@ -161,6 +161,45 @@ def error_bar_definition(etype, values):
     return {"type": etype, "n": n, "value": None, "note": "未知误差线类型"}
 
 
+def _read_case_id():
+    import os, json as _json
+    for p in ("/input/case.json", "/app/input/case.json"):
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    return _json.load(fh).get("case_id")
+            except Exception:
+                pass
+    return None
+
+
+def _write_result_json(result, out_dir, case_id=None):
+    """把脚本的真实输出写进 result.json，保证 result 来自真实执行。"""
+    import os, json as _json
+    rid = case_id or _read_case_id()
+    res = {"case_id": rid}
+    if isinstance(result, dict):
+        res.update(result)
+    else:
+        res["output"] = result
+    res.setdefault("status", "success")
+    if res.get("status") != "success" and "status_reason" not in res:
+        res["status_reason"] = res.get("status_reason") or res.get("error") or ""
+    p = os.path.join(out_dir, "result.json")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            _json.dump(res, fh, ensure_ascii=False, indent=2)
+    except Exception:
+        try:
+            p = os.path.join(os.getcwd(), "result.json")
+            with open(p, "w", encoding="utf-8") as fh:
+                _json.dump(res, fh, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+    return p
+
+
 def main(argv=None):
     _utf8_stdio()
     ap = argparse.ArgumentParser(description="scientific-data-visualization helper")
@@ -187,17 +226,24 @@ def main(argv=None):
     def emit(obj):
         print(json.dumps(obj, ensure_ascii=False, indent=2))
 
+    result = None
     if args.cmd == "chart":
-        emit(recommend_chart(args.purpose, args.structure))
+        result = recommend_chart(args.purpose, args.structure)
+        emit(result)
     elif args.cmd == "grayscale":
-        emit(check_grayscale(args.colors))
+        result = check_grayscale(args.colors)
+        emit(result)
     elif args.cmd == "palette":
-        emit({"palette": OKABE_ITO_SEQ[:args.n], "names": ["blue", "orange", "green", "red", "purple", "yellow", "gray"][:args.n],
-              "grayscale": check_grayscale(OKABE_ITO_SEQ[:args.n])})
+        result = {"palette": OKABE_ITO_SEQ[:args.n], "names": ["blue", "orange", "green", "red", "purple", "yellow", "gray"][:args.n],
+                  "grayscale": check_grayscale(OKABE_ITO_SEQ[:args.n])}
+        emit(result)
     elif args.cmd == "errorbar":
-        emit(error_bar_definition(args.type, args.values))
+        result = error_bar_definition(args.type, args.values)
+        emit(result)
     elif args.cmd == "setup":
-        emit({"matplotlib_available": _HAVE_MPL, "params": publication_setup(args.width, args.height)})
+        result = {"matplotlib_available": _HAVE_MPL, "params": publication_setup(args.width, args.height)}
+        emit(result)
+    _write_result_json(result or {}, "/app/output")
     return 0
 
 
