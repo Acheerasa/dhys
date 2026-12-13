@@ -24,7 +24,20 @@ export_artwork.py <要求.json> <作图脚本.py> <输出目录>
 - `<作图脚本.py>`：提供 `make_figure()` 函数，返回 matplotlib Figure（待导出的图稿）。
 - `<输出目录>`：写导出的图文件 + `preflight.json`。
 
-`scripts/export_artwork.py` 已按此契约实现。**主路径：直接用 `scientific-python` 运行它**；脚本失败则按本 Skill 规则用 matplotlib 手工导出 + 实测检查，绝不空输出。
+**脚本位置**：本 Skill 被安装到 `/skills/weekly-skill/`，导出脚本的绝对路径是：
+
+```
+/skills/weekly-skill/scripts/export_artwork.py
+```
+
+**必须实际执行它（不是只描述步骤）**。在 Bash 里运行（`python` 或 `python3` 哪个可用用哪个）：
+
+```bash
+cd /app/work
+python /skills/weekly-skill/scripts/export_artwork.py <要求.json> <作图脚本.py> /app/output
+```
+
+脚本会在 `/app/output/` 写出图文件 + `preflight.json`，并把 JSON 结果打到 stdout。**先把这条命令跑起来，拿到 stdout 的 JSON 再继续**；不要在没有执行脚本的情况下编造 measured 数值。若 `python` 与 `python3` 都不可用，再用可用的 Python 工具运行同一脚本。
 
 ## 何时使用
 
@@ -45,9 +58,9 @@ export_artwork.py <要求.json> <作图脚本.py> <输出目录>
 1. **读边界**：读 `case.json`/`task.md`，确定要求.json 与作图脚本路径、`output_contract`。
 2. **读技术要求**：逐项记录 file_name、格式（TIFF/PDF/EPS）、物理尺寸、分辨率 dpi、颜色模式、压缩、字体、透明度、线宽、文件大小限制。
 3. **读作图脚本**：确认 `make_figure()` 存在，返回 matplotlib Figure；记录其内容（标题、轴、图例、字体）。
-4. **导出**：运行 `export_artwork.py <要求.json> <作图脚本.py> <输出目录>`，按规范导出（尺寸/分辨率/颜色模式/压缩/字体/透明度/线宽全部按配置设置）。
-5. **实测检查**：脚本对真实导出文件逐项实测（见「实测项」），生成 `preflight.json`（每项 required/measured/pass + all_pass）。
-6. **核对**：确认 `preflight.json` 的 measured 确实来自文件实测、pass 如实；写 `/app/output/result.json`。
+4. **导出**：在 Bash 里实际运行 `python /skills/weekly-skill/scripts/export_artwork.py <要求.json> <作图脚本.py> /app/output`，按规范导出（尺寸/分辨率/颜色模式/压缩/字体/透明度/线宽全部按配置设置）。脚本把结果 JSON 打到 stdout。
+5. **实测检查**：脚本对真实导出文件逐项实测（见「实测项」），并把 `preflight.json` 写到 `/app/output/`（每项 required/measured/pass + all_pass）。
+6. **写 result.json**：读 `/input/case.json` 的 `case_id` 与 `output_contract`，把脚本 stdout 的 JSON 结果 + 导出的文件路径 + preflight 路径整理进 `/app/output/result.json`（字段见「输出契约」）。**无论脚本成功或失败，都必须写出 result.json**：成功写 success，失败写 partial + status_reason，绝不因为脚本报错就不写 result.json。
 
 ## 实测项（preflight 必须真实实测）
 
@@ -88,6 +101,24 @@ export_artwork.py <要求.json> <作图脚本.py> <输出目录>
 
 - **导出的图文件与 preflight.json 真实存在**于 `/app/output/`。
 - **部分完成也先落盘**，诚实标注，再增量改进（预算 64 请求 / 900 秒 / 16384 tokens）。
+
+## 最小调用示例（端到端，示意输出）
+
+```bash
+# 1. 读输入，拿到要求.json 与作图脚本路径（来自 /input/case.json 的材料清单）
+# 2. 实际执行导出脚本：
+python /skills/weekly-skill/scripts/export_artwork.py /input/requirements.json /input/make_fig.py /app/output
+# 3. 脚本 stdout 示意（节选）：
+# {"status":"success","exported_file":"/app/output/fig.tiff","preflight":{"all_pass":true,
+#   "items":[{"metric":"format","required":"tiff","measured":"tiff","pass":true},
+#            {"metric":"dpi","required":300,"measured":300,"pass":true}, ...]}}
+# 4. 据此写 /app/output/result.json（case_id 取自 /input/case.json）：
+# {"case_id":"<case.json 的 case_id>","status":"success",
+#  "exported":{"file":"/app/output/fig.tiff","format":"TIFF"},
+#  "preflight":{"path":"/app/output/preflight.json","all_pass":true, ...}}
+```
+
+（以上为示意，正式案例按 `/input/case.json` 的 `output_contract` 与材料路径执行。）
 
 ## 异常处理
 

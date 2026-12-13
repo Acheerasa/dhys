@@ -17,8 +17,19 @@ description: >-
 运行时提供 `office-renderer`（docx/pptx→PDF/PNG）、`scientific-python`、`pdf-text-tool`、`pdf-render-tool`、`font-discovery`（定位中英文字体）。
 
 - **读模板/写 PPTX**：`python-pptx`（`python -m pip install python-pptx`）；用 `slide_masters`/`slide_layouts`/`placeholders` 识别母版、版式、占位符结构。
+- **确定性助手脚本**：本 Skill 安装在 `/skills/weekly-skill/`，脚本绝对路径 `/skills/weekly-skill/scripts/template.py`。在 Bash 里用 `python` 或 `python3` 实际执行：
+
+```bash
+cd /app/work
+python /skills/weekly-skill/scripts/template.py font-scale --text "长标题" --width-cm 12 --base-pt 20 --min-pt 12
+python /skills/weekly-skill/scripts/template.py fit-figure --img-w 1200 --img-h 800 --box-w 10 --box-h 6
+python /skills/weekly-skill/scripts/template.py consistency pages.json
+python /skills/weekly-skill/scripts/template.py inspect template.pptx
+```
+
+**必须实际执行脚本/代码生成可编辑 PPTX**（`/app/output/` 下要有可打开的 .pptx + 导出 PDF/PNG），不能用文字描述替代。
 - **渲染检查**：`office-renderer` 导出 PDF/PNG，与 pptx 逐页比对。
-- 脚本失败就跳过，用推理完成并写证据；成品、模板继承记录、导出件、偏差记录必须真实生成到 `/app/output/`。
+- 脚本失败就跳过，用推理完成并写证据；成品、模板继承记录、导出件、偏差记录必须真实生成到 `/app/output/`，且无论成败都写 `/app/output/result.json`。
 
 ## 何时使用
 

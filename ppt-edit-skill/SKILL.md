@@ -17,9 +17,21 @@ description: >-
 运行时提供 `office-renderer`（docx/pptx→PDF/PNG）、`scientific-python`、`pdf-text-tool`、`pdf-render-tool`、`latex-compiler`。
 
 - **生成/编辑 PPTX**：`python-pptx`（`python -m pip install python-pptx`）；打开模板/母版，按槽位填内容、插图、写备注；局部编辑不改坏母版。
+- **确定性助手脚本**：本 Skill 安装在 `/skills/weekly-skill/`，脚本绝对路径 `/skills/weekly-skill/scripts/deckedit.py`。在 Bash 里用 `python` 或 `python3` 实际执行：
+
+```bash
+cd /app/work
+python /skills/weekly-skill/scripts/deckedit.py validate outline.json
+python /skills/weekly-skill/scripts/deckedit.py evidence outline.json --paper paper.json
+python /skills/weekly-skill/scripts/deckedit.py figure-plan outline.json --figures figs.json
+python /skills/weekly-skill/scripts/deckedit.py diff v1.json v2.json
+python /skills/weekly-skill/scripts/deckedit.py version-log versions.json --version v2 --changes ch.json --prev v1
+```
+
+**必须实际执行脚本/代码生成可编辑 PPTX**（`/app/output/` 下要有可打开的 .pptx + 导出 PDF/PNG），不能用文字描述替代。
 - **图表重绘**：可重绘的图用 `scientific-python`（matplotlib）还原；只能引用的原图用 `pdf-render-tool` 截取并注明。
 - **渲染检查**：`office-renderer` 导出 PDF/PNG 检查版面。
-- 脚本失败就跳过，用推理完成并写证据；成品、证据映射、diff 与版本记录必须真实生成到 `/app/output/`。
+- 脚本失败就跳过，用推理完成并写证据；成品、证据映射、diff 与版本记录必须真实生成到 `/app/output/`，且无论成败都写 `/app/output/result.json`。
 
 ## 何时使用
 

@@ -18,8 +18,19 @@ description: >-
 运行时提供 `office-renderer`（渲染 docx/pptx→PDF/PNG）、`scientific-python`、`latex-compiler`、`pdf-text-tool`、`pdf-render-tool`。
 
 - **生成/编辑 PPTX**：用 `python-pptx`（`python -m pip install python-pptx`，标准库无依赖问题）；用 `python-pptx` 打开给定模板（master/layout），按占位符填标题、正文、图表与备注。
+- **确定性助手脚本**：本 Skill 安装在 `/skills/weekly-skill/`，脚本绝对路径 `/skills/weekly-skill/scripts/deck.py`。在 Bash 里用 `python` 或 `python3` 实际执行：
+
+```bash
+cd /app/work
+python /skills/weekly-skill/scripts/deck.py validate outline.json          # 大纲校验
+python /skills/weekly-skill/scripts/deck.py evidence outline.json --paper paper.json   # 证据映射核对
+python /skills/weekly-skill/scripts/deck.py check outline.json             # 图表编号一致性
+python /skills/weekly-skill/scripts/deck.py build outline.json --template t.pptx --out /app/output   # 生成 PPTX
+```
+
+**必须实际执行脚本/代码生成 PPTX**（`/app/output/` 下要有可打开的 .pptx），不能用文字描述替代。
 - **渲染检查**：用 `office-renderer` 把成品导出 PDF/PNG 检查版面（字体、溢出、图表位置）。
-- 脚本失败就跳过，用推理完成并写证据；成品与证据映射必须真实生成到 `/app/output/`。
+- 脚本失败就跳过，用推理完成并写证据；但成品与证据映射必须真实生成到 `/app/output/`，且无论成败都写 `/app/output/result.json`。
 
 ## 何时使用
 

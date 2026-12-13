@@ -18,9 +18,23 @@ description: >-
 
 ## 运行时工具优先（主路径，必读）
 
-Harbor 运行时已内置 `scientific-python`（Python + NumPy + Matplotlib）。**主路径用 `scientific-python` 执行绘图代码**；`scripts/plot.py` 提供可复用的发表级配置、色盲安全配色与导出函数。中文字体缺失时用 `font-discovery` 工具定位可用中文字体。
+Harbor 运行时已内置 `scientific-python`（Python + NumPy + Matplotlib）。**主路径在 Bash 里用 `python` 或 `python3` 实际执行绘图代码**（哪个可用用哪个；都不行再用可用的 Python 工具）。
 
-绘图脚本是**确定性助手**；它失败就跳过，不阻塞主任务——用推理按下面的规则完成并写证据，照样产出完整 `result.json`。**图必须真实生成**（`/app/output/` 下要有可打开的 PNG/PDF），不能用文字描述替代。
+**脚本位置**：本 Skill 安装到 `/skills/weekly-skill/`，绘图助手绝对路径：
+
+```
+/skills/weekly-skill/scripts/plot.py
+```
+
+```bash
+cd /app/work
+python /skills/weekly-skill/scripts/plot.py chart --data <数据.json> --type <图型> --out /app/output/fig.png
+# 或用 plot.py 的 palette/grayscale/errorbar/setup 子命令做配色、灰度、误差线、字体配置
+```
+
+**必须实际执行脚本生成图**（`/app/output/` 下要有可打开的 PNG/PDF），不能用文字描述替代；中文字体缺失时用 `font-discovery` 定位可用中文字体。
+
+绘图脚本是**确定性助手**；它失败就跳过，不阻塞主任务——用推理按下面的规则完成并写证据，照样产出完整 `result.json`。**但图必须真实生成**，脚本跑不通时用内联 matplotlib 代码在 Bash 里绘图并落盘，仍要写完整 `result.json`。
 
 ## 何时使用
 
