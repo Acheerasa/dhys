@@ -32,6 +32,14 @@ python /skills/weekly-skill/scripts/plot.py chart \
   --out /app/output/fig.png --pdf /app/output/fig.pdf \
   --draft /app/work/result_draft.json
 
+# 可选：同一 case 追加另一张图；每次使用不同的输出 basename。
+# 不传 --append 时仍覆盖草稿，不会自动混入旧图。
+python /skills/weekly-skill/scripts/plot.py chart \
+  --case /input/case.json \
+  --data /input/data.csv --type histogram --x x \
+  --out /app/output/fig2.png --pdf /app/output/fig2.pdf \
+  --draft /app/work/result_draft.json --append
+
 # finalize 必须在所有绘图、回退和检查完成后最后执行；它是唯一写 result.json 的命令。
 python /skills/weekly-skill/scripts/plot.py finalize \
   --case /input/case.json \
@@ -49,6 +57,8 @@ python /skills/weekly-skill/scripts/plot.py finalize \
 - SQLite 用 `--table table_name` 或只读 `--query 'SELECT ...'`；只有一张用户表时可省略 `--table`。
 
 每次实际绘图还保存：`*_plot.py`（本次执行的脚本副本）、原始数据快照、`*_plot_data.json`（实际进入图形的 complete-case 数据）、`*_invocation.json`（解释器/参数/版本）和 `*_caption.md`。`--dpi` 默认 300；`figures` 中记录从文件读取的 `dims/width_px/height_px/dpi/sha256/bytes`，不是只记录计划值。
+
+`--append` 只用于同一 case 的显式累积：已有草稿必须是 success，case_id 必须同值且 JSON 类型相同，并为本次图件、代码、快照、绘图数据、调用参数和图注使用未声明过的新路径。冲突或重复路径在绘制前失败，旧草稿和旧图不被覆盖；不会按路径静默去重。追加本身也生成完整的一套真实 PNG/PDF/代码/快照。
 
 若脚本失败，不能假装出图或直接写 success。可用内联 Matplotlib 完成同等真实产物和证据，再把诚实草稿交给 finalize；无法出图则草稿必须 `partial` 或有依据的 `unable_to_judge`。
 
@@ -131,6 +141,10 @@ python /skills/weekly-skill/scripts/plot.py finalize \
 }
 ```
 
+追加两次及以上时，`figures` 和 `evidence` 按调用顺序合并且路径唯一；`chart_runs` 按 `chart_index`、`figure_name` 区分每次调用，并分别保留其 `chart_selection/encoding/annotation/caption/data_summary/data_preparation/readability/figures/evidence`。顶层 `chart_selection/encoding/annotation/caption/data_summary` 等常用字段继续存在：对象字段保留首图兼容视图并增加 `per_chart`，完整记录以 `chart_runs` 为准。顶层 `caption` 是以各 PNG 图名开头的多段文本。
+
+顶层 `readability` 是全部图表的聚合：任一图灰度失败时，聚合 `grayscale_check=failed_color_only`，`overall` 绝不能是 pass；只有每个失败图都实际应用冗余编码时才写 `redundant_encoding_applied`，否则写失败状态并由 finalize 收束为 partial。`finalize` 递归校验累积结构和全部图件，不把合法多图误判为失败。
+
 `finalize` 的行为：
 
 - case_id 必须非空，草稿与 case **同值且 JSON 类型相同**；不把不匹配改成 success。
@@ -155,4 +169,4 @@ python /skills/weekly-skill/scripts/plot.py finalize \
 python -m unittest discover -s tests -v
 ```
 
-测试用临时小 CSV 实际生成并用 PIL 验证 PNG、检查 PDF、代码/快照/图注，验证 finalize 成功及 case_id/缺产物/灰度矛盾失败，并核对 t 临界值和 SciPy 独立反函数。无需安装依赖。
+当前 9 项测试全部通过。测试用临时小 CSV 实际生成并用 PIL 验证 PNG、检查 PDF、代码/快照/图注，验证单图与同 case 两图 `--append` 后 finalize 成功、每次记录和产物均保留，并验证跨 case/重复路径追加非零且旧草稿不变、默认仍覆盖；另覆盖 case_id/缺产物/灰度矛盾失败及 t 临界值和 SciPy 独立反函数。无需安装依赖。

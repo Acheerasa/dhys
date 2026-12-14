@@ -15,7 +15,7 @@ python /skills/weekly-skill/scripts/deckedit.py build --outline /app/work/outlin
 # 可选：--template /input/template.pptx
 ```
 
-outline 使用 `pages`；每页支持 `title`、`points` 或 `body`、`notes`、`images`，以及真实 `layout` 名称或零基整数 `layout_index`。图片路径相对 outline；缺图进入 `deviations` 且不得 `ok`。默认布局按真实标题/正文占位符选择并记录依据，不固定索引。build 保存后重开核对内容和图片数，只写 deck/report，不写 `result.json`；之后仍须 snapshot/diff、渲染核验和 finalize。运行时缺依赖可由 Agent 按环境权限执行 `python -m pip install python-pptx` 后重试，脚本不自动安装；本地测试环境未安装该依赖，集成测试会 skip。
+outline 使用 `pages`；每页支持 `title`、`points` 或 `body`、`notes`、`images`，以及真实 `layout` 名称或零基整数 `layout_index`。图片路径相对 outline；缺图进入 `deviations` 且不得 `ok`。默认布局按真实标题/正文占位符选择并记录依据，不固定索引。本页有图片时，placeholder 和 fallback 正文都显式调整到左侧内容框，图片在右侧网格；fix 写入 `geometry_fixes`/正文 `geometry_fix`。build 保存后重开核对内容、图片数、实际 EMU 几何和正文—图片无重叠，重叠/几何缺失进入 `deviations`。只写 deck/report，不写 `result.json`；明确 `ok=false` 时报告仍落盘、CLI 返回 1。之后仍须 snapshot/diff、渲染核验和 finalize。运行时缺依赖可由 Agent 按环境权限执行 `python -m pip install python-pptx` 后重试，脚本不自动安装；本地测试环境未安装该依赖，集成测试会 skip。
 
 ## 2. 内容编辑（压缩/扩写/换受众/换语言）
 
@@ -40,11 +40,22 @@ outline 使用 `pages`；每页支持 `title`、`points` 或 `body`、`notes`、
 - 最终快照用 `--delivery` 标交付版；改坏用 `rollback` 从版本目录真实恢复并验 SHA256。
 - 只在 slide-level shape/槽位内改，不等于也不得改 layout/master，不牵连后页。
 
+`apply` 支持 `set_text`、`set_notes`、`replace_image`，可写 `--report /app/work/apply.json`。图片操作格式：
+
+```json
+{"op": "replace_image", "slide_id": 256, "shape_id": 5,
+ "expected_old_sha256": "<64位现有图片SHA256>", "new_image": "assets/new.png"}
+```
+
+新图路径相对 operations 文件；必须真实存在且由 python-pptx 成功解析。所有操作先校验，再修改内存；实现采用新增图片、在原包围盒内 contain 等比居中、保持原 z-order、删除旧 shape 的安全顺序，原 shape_id 会改变。保存后重开核对新 hash、实际几何及非目标页；任一失败不替换 `--out`。report 的 `image_replacements` 记录 old/new shape_id、hash、原始框和实际几何。只支持顶层普通图片；group/不可读链接图片会拒绝，裁剪、特效、动画等复杂属性不属于保留承诺。明确 `ok=false` 时 CLI 返回 1，异常返回 2。
+
 ## 5. 模板约束与导出渲染
 
 - 用模板占位符/字号层级/配色/页脚；长标题换行精简（保留术语）。
 - office-renderer 导出 PDF/PNG 检查字体/溢出/裁切/项目符号。
 - 源 PPTX 逐页可编辑，不整页渲染成图。
+- `verify-artifacts` 的 PDF 页数优先使用已有 `pypdf`，再试 `PyMuPDF(fitz)`、`pdfinfo`；最后才扫描未压缩 `/Type /Page`，并在 `page_count_limitation` 标明压缩对象流限制。找不到页对象必须失败，不把 0 当有效页数；实现自包含，不运行时导入其他 Skill。
+- `build/apply/verify-artifacts` 明确 `ok=false` 时仍写指定报告并返回 1；均不得写 `result.json`。`finalize` 的 partial 写盘语义保持不变。
 
 ## 6. 常见失败（必须避免）
 

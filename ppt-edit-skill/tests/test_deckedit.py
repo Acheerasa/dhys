@@ -8,7 +8,9 @@ import json
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import struct
+import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 import zipfile
@@ -25,7 +27,7 @@ def write_json(path, value):
     Path(path).write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
 
 
-def make_png(path):
+def make_png(path, width=1, height=1, color=(255, 0, 0, 255)):
     def chunk(kind, payload):
         return (
             struct.pack(">I", len(payload))
@@ -34,10 +36,10 @@ def make_png(path):
             + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
         )
 
-    raw = b"\x00\xff\x00\x00\xff"
+    raw = b"".join(b"\x00" + bytes(color) * width for _ in range(height))
     data = (
         b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
         + chunk(b"IDAT", zlib.compress(raw))
         + chunk(b"IEND", b"")
     )
@@ -383,6 +385,194 @@ class DeckEditTests(unittest.TestCase):
         self.assertEqual((picture.width, picture.height), (300, 150))
         self.assertEqual((picture.left, picture.top), (10, 95))
 
+    def test_pdf_page_count_prefers_pypdf(self):
+        pdf = self.root / "deck.pdf"
+        make_pdf(pdf, 1)
+        reader = mock.Mock(return_value=types.SimpleNamespace(pages=[object(), object(), object()]))
+        fake = types.SimpleNamespace(PdfReader=reader)
+        with mock.patch.dict(sys.modules, {"pypdf": fake}):
+            result = deckedit._pdf_page_count(pdf)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["page_count"], 3)
+        self.assertEqual(result["method"], "pypdf")
+        reader.assert_called_once_with(str(pdf))
+
+    def test_pdf_page_count_uses_pymupdf_when_pypdf_unavailable(self):
+        pdf = self.root / "deck.pdf"
+        make_pdf(pdf, 1)
+
+        class Document:
+            page_count = 2
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        fake = types.SimpleNamespace(open=mock.Mock(return_value=Document()))
+        with mock.patch.dict(sys.modules, {"pypdf": None, "fitz": fake}):
+            result = deckedit._pdf_page_count(pdf)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["page_count"], 2)
+        self.assertEqual(result["method"], "PyMuPDF")
+        self.assertEqual(result["attempts"][0]["backend"], "pypdf")
+
+    def test_pdf_page_count_uses_pdfinfo_before_regex(self):
+        pdf = self.root / "deck.pdf"
+        make_pdf(pdf, 1)
+        completed = types.SimpleNamespace(returncode=0, stdout="Title: x\nPages: 4\n", stderr="")
+        with mock.patch.dict(sys.modules, {"pypdf": None, "fitz": None}):
+            with mock.patch.object(deckedit.shutil, "which", return_value="pdfinfo"):
+                with mock.patch.object(deckedit.subprocess, "run", return_value=completed) as run:
+                    result = deckedit._pdf_page_count(pdf)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["page_count"], 4)
+        self.assertEqual(result["method"], "pdfinfo")
+        self.assertEqual(run.call_args.kwargs["timeout"], 60)
+
+    def test_pdf_regex_fallback_is_limited_and_can_fail_closed(self):
+        pdf = self.root / "deck.pdf"
+        make_pdf(pdf, 2)
+        with mock.patch.dict(sys.modules, {"pypdf": None, "fitz": None}):
+            with mock.patch.object(deckedit.shutil, "which", return_value=None):
+                result = deckedit._pdf_page_count(pdf)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["page_count"], 2)
+                self.assertIn("压缩对象流", result["limitation"])
+                pdf.write_bytes(b"%PDF-1.7\ncompressed object streams only\n%%EOF")
+                failed = deckedit._pdf_page_count(pdf)
+        self.assertFalse(failed["ok"])
+        self.assertIsNone(failed["page_count"])
+        self.assertIn("未找到", failed["error"])
+
+    def test_build_geometry_fix_applies_to_placeholder_and_fallback(self):
+        prs = types.SimpleNamespace(slide_width=1000, slide_height=500)
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                body = types.SimpleNamespace(
+                    left=900, top=10, width=900, height=400, rotation=15
+                )
+                fix = deckedit._fix_build_body_geometry(body, prs, True, fallback)
+                self.assertEqual((body.left, body.top, body.width, body.height), (70, 110, 520, 330))
+                self.assertEqual(body.rotation, 0)
+                self.assertEqual(fix["placeholder"], not fallback)
+                self.assertTrue(fix["changed"])
+                self.assertLess(body.left + body.width, deckedit._build_image_area(prs)[0])
+        untouched = types.SimpleNamespace(left=1, top=2, width=3, height=4, rotation=0)
+        self.assertIsNone(deckedit._fix_build_body_geometry(untouched, prs, False, False))
+        self.assertEqual(untouched.width, 3)
+
+    def test_build_saved_geometry_check_accepts_separate_body_and_picture(self):
+        fix = {"expected_area": {"left": 70, "top": 110, "width": 520, "height": 330}}
+        page = {
+            "page": 1,
+            "body": {"shape_id": 2, "geometry_fix": fix},
+            "images": {"items": [{"inserted": True, "shape_id": 3}]},
+        }
+        shapes = {
+            2: {"geometry": {"left": 70, "top": 110, "width": 520, "height": 330, "rotation": 0}},
+            3: {"geometry": {"left": 630, "top": 110, "width": 300, "height": 330, "rotation": 0}},
+        }
+        deviations = []
+        deckedit._verify_built_geometry(page, shapes, deviations)
+        self.assertEqual(deviations, [])
+        self.assertTrue(page["body"]["geometry_ok"])
+        self.assertFalse(page["images"]["geometry_checks"][0]["overlap"])
+
+    def test_build_saved_geometry_check_records_overlap_deviation_and_fix(self):
+        fix = {"expected_area": {"left": 70, "top": 110, "width": 720, "height": 330}}
+        page = {
+            "page": 1,
+            "body": {"shape_id": 2, "geometry_fix": fix},
+            "images": {"items": [{"inserted": True, "shape_id": 3}]},
+        }
+        shapes = {
+            2: {"geometry": {"left": 70, "top": 110, "width": 720, "height": 330, "rotation": 0}},
+            3: {"geometry": {"left": 630, "top": 110, "width": 300, "height": 330, "rotation": 0}},
+        }
+        deviations = []
+        deckedit._verify_built_geometry(page, shapes, deviations)
+        self.assertEqual([item["kind"] for item in deviations], ["body_image_overlap"])
+        self.assertIs(deviations[0]["fix"], fix)
+        self.assertFalse(page["body"]["geometry_ok"])
+
+    def test_apply_diff_allows_only_declared_image_shape_replacement(self):
+        diff = {
+            "slides": {
+                "added": [], "removed": [], "reordered": False,
+                "changed": [{
+                    "slide_id": 256, "fields": {},
+                    "shapes": {"added": [{"shape_id": 9}], "removed": [{"shape_id": 2}], "changed": []},
+                }],
+            },
+            "dimensions": {},
+        }
+        operations = [{"op": "replace_image", "slide_id": 256, "shape_id": 2}]
+        replacements = [{"slide_id": 256, "old_shape_id": 2, "new_shape_id": 9}]
+        deckedit._validate_apply_diff(diff, operations, replacements)
+        diff["slides"]["changed"][0]["shapes"]["added"].append({"shape_id": 10})
+        with self.assertRaises(ValueError):
+            deckedit._validate_apply_diff(diff, operations, replacements)
+
+    def test_replacement_image_rejects_missing_file_before_modification(self):
+        with self.assertRaisesRegex(ValueError, "不存在"):
+            deckedit._replacement_image("missing.png", self.root)
+
+    def test_build_cli_ok_false_returns_one_and_preserves_report(self):
+        expected = {"ok": False, "deviations": [{"kind": "missing_image"}]}
+
+        def fake_build(outline, out, template, report):
+            write_json(report, expected)
+            return expected
+
+        report = self.root / "build.json"
+        with mock.patch.object(deckedit, "build_deck", side_effect=fake_build):
+            with redirect_stdout(io.StringIO()):
+                code = deckedit.main([
+                    "build", "--outline", str(self.root / "outline.json"),
+                    "--out", str(self.root / "deck.pptx"), "--report", str(report),
+                ])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8")), expected)
+        self.assertFalse((self.root / "result.json").exists())
+
+    def test_apply_cli_ok_false_returns_one_and_writes_report(self):
+        expected = {"ok": False, "reopened_verified": False}
+        report = self.root / "apply.json"
+        with mock.patch.object(deckedit, "apply_operations", return_value=expected):
+            with redirect_stdout(io.StringIO()):
+                code = deckedit.main([
+                    "apply", "--deck", str(self.root / "start.pptx"),
+                    "--operations", str(self.root / "operations.json"),
+                    "--out", str(self.root / "deck.pptx"), "--report", str(report),
+                ])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8")), expected)
+        self.assertFalse((self.root / "result.json").exists())
+
+    def test_verify_cli_ok_false_returns_one_and_writes_report(self):
+        report = self.root / "verification.json"
+        with redirect_stdout(io.StringIO()):
+            code = deckedit.main([
+                "verify-artifacts", "--deck", str(self.root / "missing.pptx"), "--out", str(report)
+            ])
+        self.assertEqual(code, 1)
+        written = json.loads(report.read_text(encoding="utf-8"))
+        self.assertFalse(written["ok"])
+        self.assertIn("PPTX 不存在", written["issues"][0])
+        self.assertFalse((self.root / "result.json").exists())
+
+    def test_finalize_partial_exit_semantics_unchanged(self):
+        partial = {"status": "partial", "status_reason": "expected"}
+        with mock.patch.object(deckedit, "finalize_result", return_value=partial):
+            with redirect_stdout(io.StringIO()):
+                code = deckedit.main([
+                    "finalize", "--case", str(self.root / "case.json"),
+                    "--draft", str(self.root / "draft.json"), "--output", str(self.root / "result.json"),
+                ])
+        self.assertEqual(code, 0)
+
     def test_finalize_turns_corrupt_pptx_into_partial(self):
         deck = self.root / "bad.pptx"
         deck.write_bytes(b"not a zip")
@@ -422,7 +612,8 @@ class BuildIntegrationTests(unittest.TestCase):
         write_json(outline, {"pages": [
             {"page": 1, "title": "真实标题", "points": ["甲", "乙"],
              "notes": "真实备注", "images": ["pixel.png"]},
-            {"page": 2, "title": "补槽标题", "body": "正文文本", "layout_index": blank_index},
+            {"page": 2, "title": "补槽标题", "body": "正文文本", "layout_index": blank_index,
+             "images": ["pixel.png"]},
         ]})
         report_path = self.root / "build.json"
         report = deckedit.build_deck(
@@ -435,6 +626,11 @@ class BuildIntegrationTests(unittest.TestCase):
         self.assertEqual(report["pages"][0]["notes"]["actual"], "真实备注")
         self.assertTrue(report["pages"][1]["title"]["fallback_textbox"])
         self.assertTrue(report["pages"][1]["body"]["fallback_textbox"])
+        self.assertEqual(len(report["geometry_fixes"]), 2)
+        for page in report["pages"]:
+            self.assertTrue(page["body"]["geometry_ok"], page)
+            self.assertTrue(page["images"]["geometry_ok"], page)
+            self.assertTrue(all(not item["overlap"] for item in page["images"]["geometry_checks"]))
         self.assertEqual(json.loads(report_path.read_text(encoding="utf-8")), report)
         self.assertEqual(deckedit.inspect_pptx(self.root / "deck.pptx")["slide_count"], 2)
 
@@ -462,6 +658,81 @@ class BuildIntegrationTests(unittest.TestCase):
         self.assertEqual(report["pages"][0]["layout"]["source"], "explicit_index")
         self.assertEqual(report["deviations"][0]["kind"], "missing_image")
         self.assertTrue(template.is_file())
+
+
+@unittest.skipUnless(importlib.util.find_spec("pptx") is not None, "python-pptx 未安装；跳过 PPTX 集成测试")
+class ApplyIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def make_deck(self):
+        from pptx import Presentation
+
+        make_png(self.root / "old.png")
+        prs = Presentation()
+        blank = next(layout for layout in prs.slide_layouts if not any(deckedit._layout_capabilities(layout).values()))
+        first = prs.slides.add_slide(blank)
+        second = prs.slides.add_slide(blank)
+        target = first.shapes.add_picture(str(self.root / "old.png"), 100, 120, 400, 200)
+        text = first.shapes.add_textbox(100, 400, 500, 100)
+        text.text = "old text"
+        other = second.shapes.add_picture(str(self.root / "old.png"), 200, 200)
+        deck = self.root / "start.pptx"
+        prs.save(deck)
+        return deck, int(first.slide_id), int(second.slide_id), target, text, other
+
+    def test_replace_image_reopens_hash_geometry_and_non_target_slide(self):
+        deck, sid, other_sid, target, _, _ = self.make_deck()
+        old_hash = hashlib.sha256(target.image.blob).hexdigest()
+        old_geometry = deckedit._geometry(target)
+        make_png(self.root / "new.png", width=1, height=2, color=(0, 0, 255, 255))
+        operations = self.root / "operations.json"
+        write_json(operations, {"operations": [{
+            "op": "replace_image", "slide_id": sid, "shape_id": int(target.shape_id),
+            "expected_old_sha256": old_hash, "new_image": "new.png",
+        }]})
+        out = self.root / "deck.pptx"
+        result = deckedit.apply_operations(deck, operations, out)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["reopened_verified"])
+        record = result["image_replacements"][0]
+        self.assertEqual(record["old_sha256"], old_hash)
+        self.assertEqual(record["original_box"], old_geometry)
+        self.assertEqual(record["fit"], "contain")
+        self.assertEqual(record["new_geometry"]["width"], 100)
+        self.assertEqual(record["new_geometry"]["height"], 200)
+        self.assertEqual(record["new_geometry"]["left"], 250)
+        self.assertNotEqual(record["new_shape_id"], record["old_shape_id"])
+        after = deckedit.inspect_pptx(out)
+        target_slide = next(slide for slide in after["slides"] if slide["slide_id"] == sid)
+        shapes = deckedit._flatten_shapes(target_slide["shapes"])
+        self.assertNotIn(record["old_shape_id"], shapes)
+        self.assertEqual(shapes[record["new_shape_id"]]["images"][0]["sha256"], record["new_sha256"])
+        changed = {item["slide_id"] for item in result["diff"]["slides"]["changed"]}
+        self.assertEqual(changed, {sid})
+        self.assertNotIn(other_sid, changed)
+
+    def test_any_failed_guard_leaves_entire_batch_and_out_untouched(self):
+        deck, sid, _, target, text, _ = self.make_deck()
+        operations = self.root / "operations.json"
+        write_json(operations, {"operations": [
+            {"op": "set_text", "slide_id": sid, "shape_id": int(text.shape_id),
+             "expected_old_text": "old text", "new_text": "must not be saved"},
+            {"op": "replace_image", "slide_id": sid, "shape_id": int(target.shape_id),
+             "expected_old_sha256": "0" * 64, "new_image": "old.png"},
+        ]})
+        out = self.root / "deck.pptx"
+        out.write_bytes(b"existing-output-must-not-change")
+        with self.assertRaisesRegex(ValueError, "expected_old_sha256"):
+            deckedit.apply_operations(deck, operations, out)
+        self.assertEqual(out.read_bytes(), b"existing-output-must-not-change")
+        reopened = deckedit.inspect_pptx(deck)
+        slide = next(item for item in reopened["slides"] if item["slide_id"] == sid)
+        self.assertEqual(deckedit._flatten_shapes(slide["shapes"])[int(text.shape_id)]["text"], "old text")
 
 
 if __name__ == "__main__":

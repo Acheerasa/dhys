@@ -33,6 +33,10 @@ CONTRACT_META_KEYS = {
     "required_files", "required_fields", "required_artifacts", "artifacts",
     "files", "outputs", "fields", "layout", "role", "status", "case_id",
 }
+# 1 pt = 12700 EMU。只允许舍入/渲染级细小越界，负尺寸从不豁免。
+SHAPE_BOUNDS_TOLERANCE_EMU = 12700
+PICTURE_ASPECT_REL_TOLERANCE = 0.01
+TABLE_GEOMETRY_TOLERANCE_EMU = 2
 
 
 def _utf8_stdio():
@@ -438,13 +442,35 @@ def _is_picture(shape):
     return int(getattr(shape, "shape_type", -1)) == 13
 
 
-def _extract_slide(slide):
+def _table_source_record(shape, slide_width, slide_height):
+    """保留真实表格结构；调用者必须提供源页面的真实 EMU 尺寸。"""
+    if slide_width is None or slide_height is None:
+        raise ValueError("源 slide 尺寸不可读，无法约束表格位置")
+    table = shape.table
+    rows, columns = len(table.rows), len(table.columns)
+    if rows < 1 or columns < 1:
+        raise ValueError(f"表格行列数无效: {rows}x{columns}")
+    cells = [[table.cell(row, column).text for column in range(columns)] for row in range(rows)]
+    return {
+        "name": getattr(shape, "name", ""), "rows": rows, "columns": columns,
+        "cells": cells, "source_box": _box(shape),
+        "source_slide_size": [int(slide_width), int(slide_height)],
+    }
+
+
+def _extract_slide(slide, slide_width=None, slide_height=None):
     title_shape = slide.shapes.title
     title = _shape_text(title_shape) if title_shape is not None else ""
     title_id = getattr(title_shape, "shape_id", None)
-    body_parts, images, errors = [], [], []
+    body_parts, images, tables, errors = [], [], [], []
     for shape in _iter_shapes(slide.shapes):
-        if getattr(shape, "shape_id", None) != title_id:
+        if getattr(shape, "has_table", False):
+            # 表格不再压平进 body；结构和逐单元格文本单独进入 tables。
+            try:
+                tables.append(_table_source_record(shape, slide_width, slide_height))
+            except Exception as exc:
+                errors.append(f"表格 {getattr(shape, 'name', '?')} 无法完整读取: {exc}")
+        elif getattr(shape, "shape_id", None) != title_id:
             text = _shape_text(shape)
             if text:
                 body_parts.append(text)
@@ -462,7 +488,8 @@ def _extract_slide(slide):
         errors.append(f"备注无法读取: {exc}")
     return {
         "title": title, "body": "\n".join(body_parts), "images": images,
-        "notes": notes, "source_layout": slide.slide_layout.name, "errors": errors,
+        "tables": tables, "notes": notes, "source_layout": slide.slide_layout.name,
+        "errors": errors,
     }
 
 
@@ -674,6 +701,74 @@ def _add_picture(slide, image, box, prs, Cm):
     return picture, fit
 
 
+def _table_target_box(spec, region, prs, Cm):
+    """把源表归一化位置仿射映射到分配区域；无源几何时才接受显式 box/区域。"""
+    source_box = spec.get("source_box")
+    source_size = spec.get("source_slide_size")
+    if source_box is not None or source_size is not None:
+        if not isinstance(source_box, (list, tuple)) or len(source_box) != 4 or \
+                not isinstance(source_size, (list, tuple)) or len(source_size) != 2:
+            raise ValueError("表格 source_box/source_slide_size 必须完整")
+        source_width, source_height = float(source_size[0]), float(source_size[1])
+        if source_width <= 0 or source_height <= 0:
+            raise ValueError("表格源 slide 尺寸必须为正")
+        left, top, width, height = [float(value) for value in source_box]
+        if width <= 0 or height <= 0:
+            raise ValueError("源表格宽高必须为正")
+        region_left, region_top, region_width, region_height = region
+        box = [
+            int(round(region_left + left / source_width * region_width)),
+            int(round(region_top + top / source_height * region_height)),
+            int(round(width / source_width * region_width)),
+            int(round(height / source_height * region_height)),
+        ]
+        position_model = "源表格 left/top/width/height 分别按源 slide 归一化后映射到目标分配区域"
+    elif spec.get("box") is not None:
+        try:
+            box = _explicit_image_box(spec, prs, Cm)
+        except ValueError as exc:
+            raise ValueError(f"表格 {exc}") from exc
+        position_model = "outline 显式 box"
+    else:
+        box = list(region)
+        position_model = "无源几何，使用目标分配区域"
+    if box[2] <= 0 or box[3] <= 0:
+        raise ValueError("目标表格宽高必须为正且映射后不能舍入为零")
+    left, top, width, height = box
+    tolerance = SHAPE_BOUNDS_TOLERANCE_EMU
+    if left < -tolerance or top < -tolerance or left + width > int(prs.slide_width) + tolerance or \
+            top + height > int(prs.slide_height) + tolerance:
+        raise ValueError(f"目标表格严重越界: box={box}, slide={[int(prs.slide_width), int(prs.slide_height)]}")
+    return box, position_model
+
+
+def _rebuild_table(slide, spec, region, prs, Cm):
+    rows, columns = spec.get("rows"), spec.get("columns")
+    if isinstance(rows, bool) or isinstance(columns, bool) or \
+            not isinstance(rows, int) or not isinstance(columns, int) or rows < 1 or columns < 1:
+        raise ValueError("表格 rows/columns 必须是正整数")
+    cells = spec.get("cells")
+    if not isinstance(cells, list) or len(cells) != rows or \
+            any(not isinstance(row, list) or len(row) != columns for row in cells):
+        raise ValueError("表格 cells 必须与 rows/columns 完全一致")
+    box, position_model = _table_target_box(spec, region, prs, Cm)
+    graphic_frame = slide.shapes.add_table(rows, columns, *box)
+    table = graphic_frame.table
+    if len(table.rows) != rows or len(table.columns) != columns:
+        raise RuntimeError("新建表格实际行列数与声明不一致")
+    for row in range(rows):
+        for column in range(columns):
+            table.cell(row, column).text = _as_text(cells[row][column])
+    return {
+        "name": spec.get("name", ""), "rows": rows, "columns": columns,
+        "cells": [[_as_text(value) for value in row] for row in cells],
+        "source_box": spec.get("source_box"), "source_slide_size": spec.get("source_slide_size"),
+        "target_region": list(region), "expected_box": list(box),
+        "actual_box": _box(graphic_frame), "position_model": position_model,
+        "geometry_tolerance_emu": TABLE_GEOMETRY_TOLERANCE_EMU,
+    }
+
+
 def _outline_pages(mapping, outline_path, mapping_path):
     data = None
     base_dir = Path(mapping_path).resolve().parent
@@ -690,7 +785,7 @@ def _outline_pages(mapping, outline_path, mapping_path):
         data = mapping["outline"]
     elif isinstance(mapping.get("slides"), list):
         data = mapping["slides"]
-    elif any(any(key in item for key in ("title", "body", "images", "notes")) for item in _mapping_pages(mapping) if isinstance(item, dict)):
+    elif any(any(key in item for key in ("title", "body", "images", "tables", "notes")) for item in _mapping_pages(mapping) if isinstance(item, dict)):
         data = _mapping_pages(mapping)
     if data is None:
         return None, base_dir
@@ -706,7 +801,7 @@ def _outline_pages(mapping, outline_path, mapping_path):
         page.update({
             "title": _as_text(item.get("title")), "body": _as_text(item.get("body")),
             "notes": _as_text(item.get("notes")), "images": item.get("images", []),
-            "errors": [],
+            "tables": item.get("tables", []), "errors": [],
         })
         pages.append(page)
     return pages, base_dir
@@ -717,17 +812,20 @@ def _source_pages(source):
     prs = Presentation(str(source))
     pages = []
     for slide in prs.slides:
-        pages.append(_extract_slide(slide))
+        pages.append(_extract_slide(slide, prs.slide_width, prs.slide_height))
     if not pages:
         raise ValueError("source PPTX 没有页面")
     return pages
 
 
 def _expected_page(page):
+    tables = page.get("tables", [])
     return {
         "expected_text": [text for text in (page.get("title"), page.get("body")) if _norm_text(text)],
         "expected_notes": page.get("notes", ""),
         "expected_image_count": len(page.get("images", [])),
+        "expected_table_count": len(tables),
+        "expected_tables": tables,
     }
 
 
@@ -776,10 +874,15 @@ def adapt_deck(source, template, mapping_path, out, outline_path=None, report_pa
                     deviations.append({"page": number, "what": "added_body_textbox", "why": f"layout {layout.name} 无正文槽位"})
                 body_shape.text_frame.text = page["body"]
             images = [_resolve_image(image, base_dir) for image in page.get("images", [])]
+            tables = page.get("tables", [])
+            if not isinstance(tables, list):
+                raise ValueError("tables 必须是数组")
             picture_slots = _placeholders(slide, {"PICTURE"})
             auto_images = [image for image in images if _explicit_image_box(image, prs, Cm) is None]
             extras = max(0, len(auto_images) - len(picture_slots))
-            if extras:
+            # 无表格时保持原图片布局；有表格时与其共享正文之外的补充区域。
+            supplemental_count = len(tables) + extras
+            if supplemental_count:
                 extra_box = list(content_box)
                 if page.get("body"):
                     text_height = max(1, int(content_box[3] * 0.42))
@@ -788,13 +891,26 @@ def adapt_deck(source, template, mapping_path, out, outline_path=None, report_pa
                     gap = int(prs.slide_height * 0.015)
                     extra_box[1] = content_box[1] + text_height + gap
                     extra_box[3] = max(1, content_box[3] - text_height - gap)
-                extra_boxes = _grid_boxes(extra_box, extras)
+                supplemental_boxes = _grid_boxes(extra_box, supplemental_count)
+            else:
+                supplemental_boxes = []
+            table_boxes = supplemental_boxes[:len(tables)]
+            picture_extra_boxes = supplemental_boxes[len(tables):]
+            table_results = []
+            for table_spec, table_region in zip(tables, table_boxes):
+                if not isinstance(table_spec, dict):
+                    raise ValueError("每个 tables 项必须是对象")
+                table_results.append(_rebuild_table(slide, table_spec, table_region, prs, Cm))
+            if table_results:
+                deviations.append({
+                    "page": number, "what": f"rebuilt_{len(table_results)}_table_shapes",
+                    "why": "源表格按逐单元格文本、行列数和归一化位置约束真实重建",
+                })
+            if extras:
                 deviations.append({
                     "page": number, "what": f"added_{extras}_picture_shapes",
                     "why": f"layout {layout.name} 图片槽位不足；已在该页版心内补 shape",
                 })
-            else:
-                extra_boxes = []
             auto_index, extra_index = 0, 0
             image_results = []
             for image_index, image in enumerate(images, 1):
@@ -802,7 +918,7 @@ def adapt_deck(source, template, mapping_path, out, outline_path=None, report_pa
                 if box is None and auto_index < len(picture_slots):
                     box = _box(picture_slots[auto_index])
                 elif box is None:
-                    box = extra_boxes[extra_index]
+                    box = picture_extra_boxes[extra_index]
                     extra_index += 1
                 if _explicit_image_box(image, prs, Cm) is None:
                     auto_index += 1
@@ -819,10 +935,11 @@ def adapt_deck(source, template, mapping_path, out, outline_path=None, report_pa
             errors.extend(f"第 {number} 页: {message}" for message in page.get("errors", []))
             expected = dict(page)
             expected["images"] = images
+            expected["tables"] = table_results
             record = {
                 "page": number, "role": role, "layout": layout.name,
                 "layout_partname": _partname(layout.part), "master_partname": _partname(master.part),
-                **_expected_page(expected), "images": image_results,
+                **_expected_page(expected), "images": image_results, "tables": table_results,
             }
             records.append(record)
         except Exception as exc:
@@ -868,19 +985,87 @@ def _zip_integrity(path):
         return {"ok": False, "error": str(exc)}
 
 
-def _slide_actual(slide, number):
+def _picture_actual(shape, fit_record=None):
+    record = {
+        "name": getattr(shape, "name", ""), "geometry": _geometry(shape),
+        "fit_record": fit_record, "aspect_checked": False, "issues": [],
+    }
+    fit = fit_record.get("fit", {}) if isinstance(fit_record, dict) else {}
+    fit_mode = fit.get("mode") if isinstance(fit, dict) else None
+    record["declared_fit"] = fit_mode
+    try:
+        crop = {key: float(getattr(shape, "crop_" + key, 0.0) or 0.0)
+                for key in ("left", "top", "right", "bottom")}
+        record["crop"] = crop
+        record["intentional_crop"] = fit_mode == "fill" and any(abs(value) > 1e-12 for value in crop.values())
+        if isinstance(fit, dict) and isinstance(fit.get("crop"), dict):
+            record["recorded_crop"] = fit["crop"]
+    except Exception as exc:
+        record["issues"].append(f"图片 crop 读取失败: {exc}")
+        return record
+    try:
+        native_width, native_height = shape.image.size
+        record["native_size"] = [int(native_width), int(native_height)]
+        width, height = int(shape.width), int(shape.height)
+        effective_width = float(native_width) * (1.0 - crop["left"] - crop["right"])
+        effective_height = float(native_height) * (1.0 - crop["top"] - crop["bottom"])
+        if width <= 0 or height <= 0 or effective_width <= 0 or effective_height <= 0:
+            raise ValueError("声明尺寸或 crop 后原生尺寸非正")
+        native_ratio = effective_width / effective_height
+        declared_ratio = width / height
+        relative_error = abs(declared_ratio - native_ratio) / native_ratio
+        record.update({
+            "effective_native_aspect_ratio": native_ratio,
+            "declared_aspect_ratio": declared_ratio,
+            "aspect_relative_error": relative_error,
+            "aspect_relative_tolerance": PICTURE_ASPECT_REL_TOLERANCE,
+            "aspect_checked": True,
+            "stretch_suspected": relative_error > PICTURE_ASPECT_REL_TOLERANCE,
+        })
+        if record["stretch_suspected"]:
+            record["issues"].append(
+                f"疑似拉伸: 声明宽高比 {declared_ratio:.6f}，crop 后原生宽高比 {native_ratio:.6f}，"
+                f"相对误差 {relative_error:.4%} > {PICTURE_ASPECT_REL_TOLERANCE:.2%}"
+            )
+    except Exception as exc:
+        record["aspect_unavailable_reason"] = str(exc)
+    return record
+
+
+def _table_actual(shape):
+    table = shape.table
+    rows, columns = len(table.rows), len(table.columns)
+    return {
+        "name": getattr(shape, "name", ""), "rows": rows, "columns": columns,
+        "cells": [[table.cell(row, column).text for column in range(columns)] for row in range(rows)],
+        "geometry": _geometry(shape), "box": _box(shape),
+    }
+
+
+def _slide_actual(slide, number, expected=None):
     title_shape = slide.shapes.title
     title_id = getattr(title_shape, "shape_id", None)
-    texts, body = [], []
-    pictures = 0
+    texts, body, pictures, tables, issues = [], [], [], [], []
+    fit_records = expected.get("images", []) if isinstance(expected, dict) else []
+    if not isinstance(fit_records, list):
+        fit_records = []
     for shape in _iter_shapes(slide.shapes):
         text = _shape_text(shape)
         if text:
             texts.append(text)
             if getattr(shape, "shape_id", None) != title_id:
                 body.append(text)
+        if getattr(shape, "has_table", False):
+            try:
+                tables.append(_table_actual(shape))
+            except Exception as exc:
+                issues.append(f"表格 {getattr(shape, 'name', '?')} 读取失败: {exc}")
         if _is_picture(shape):
-            pictures += 1
+            picture_index = len(pictures)
+            fit_record = fit_records[picture_index] if picture_index < len(fit_records) else None
+            picture = _picture_actual(shape, fit_record)
+            pictures.append(picture)
+            issues.extend(f"图片 {picture['name'] or picture_index + 1}: {message}" for message in picture["issues"])
     notes = ""
     notes_error = None
     try:
@@ -894,12 +1079,59 @@ def _slide_actual(slide, number):
         "text_char_count": len(_norm_text("\n".join(texts))),
         "body_char_count": len(_norm_text("\n".join(body))),
         "notes": notes, "notes_char_count": len(_norm_text(notes)),
-        "picture_count": pictures, "notes_error": notes_error,
+        "picture_count": len(pictures), "pictures": pictures,
+        "table_count": len(tables), "tables": tables,
+        "notes_error": notes_error, "issues": issues,
     }
 
 
+def _shape_bounds_actual(prs):
+    """只枚举 slide.shapes 顶层；不会把 layout/master 装饰当成 slide shape。"""
+    slide_width, slide_height = int(prs.slide_width), int(prs.slide_height)
+    report = {
+        "slide_width": slide_width, "slide_height": slide_height,
+        "tolerance_emu": SHAPE_BOUNDS_TOLERANCE_EMU,
+        "tolerance_cm": round(SHAPE_BOUNDS_TOLERANCE_EMU / 360000, 6),
+        "scope": "仅逐页 slide.shapes 顶层 shape；group 按整体外框检查；不枚举 layout/master 装饰",
+        "slides": [], "issues": [],
+    }
+    for number, slide in enumerate(prs.slides, 1):
+        slide_record = {"page": number, "shapes": []}
+        for shape in slide.shapes:
+            item = {
+                "shape_id": getattr(shape, "shape_id", None), "name": getattr(shape, "name", ""),
+                "shape_type": str(getattr(shape, "shape_type", "")), "issues": [],
+            }
+            try:
+                left, top = int(shape.left), int(shape.top)
+                width, height = int(shape.width), int(shape.height)
+                right, bottom = left + width, top + height
+                item.update({
+                    "left": left, "top": top, "width": width, "height": height,
+                    "right": right, "bottom": bottom,
+                })
+                if width < 0 or height < 0:
+                    item["issues"].append(f"负尺寸 width={width}, height={height}")
+                severe = left < -SHAPE_BOUNDS_TOLERANCE_EMU or top < -SHAPE_BOUNDS_TOLERANCE_EMU or \
+                    right > slide_width + SHAPE_BOUNDS_TOLERANCE_EMU or \
+                    bottom > slide_height + SHAPE_BOUNDS_TOLERANCE_EMU
+                item["severe_out_of_bounds"] = severe
+                if severe:
+                    item["issues"].append(
+                        f"严重越界: left/top/right/bottom={[left, top, right, bottom]}，"
+                        f"slide={[slide_width, slide_height]}，容差={SHAPE_BOUNDS_TOLERANCE_EMU} EMU"
+                    )
+            except Exception as exc:
+                item["issues"].append(f"shape 几何不可读: {exc}")
+            for message in item["issues"]:
+                report["issues"].append(f"第 {number} 页 shape {item['name'] or item['shape_id']}: {message}")
+            slide_record["shapes"].append(item)
+        report["slides"].append(slide_record)
+    return report
+
+
 def verify_pptx(path, expected_slides=None, expected_slide_count=None):
-    """重开 PPTX，核对 zip、实际页数以及给定预期的文本/图片/备注。"""
+    """重开 PPTX，核对 zip、内容、表格、逐页 shape 边界与图片纵横比。"""
     result = {"ok": False, "path": str(path), "zip": _zip_integrity(path), "problems": []}
     if not result["zip"]["ok"]:
         result["problems"].append("PPTX zip 完整性/必要 part 检查失败")
@@ -908,7 +1140,19 @@ def verify_pptx(path, expected_slides=None, expected_slide_count=None):
         prs = Presentation(str(path))
         result["reopened"] = True
         result["slide_count"] = len(prs.slides)
-        result["slides"] = [_slide_actual(slide, number) for number, slide in enumerate(prs.slides, 1)]
+        result["slide_width"] = int(prs.slide_width)
+        result["slide_height"] = int(prs.slide_height)
+        result["slides"] = [
+            _slide_actual(
+                slide, number,
+                expected_slides[number - 1] if expected_slides is not None and number <= len(expected_slides) else None,
+            )
+            for number, slide in enumerate(prs.slides, 1)
+        ]
+        result["shape_bounds"] = _shape_bounds_actual(prs)
+        result["problems"].extend(result["shape_bounds"]["issues"])
+        for slide in result["slides"]:
+            result["problems"].extend(f"第 {slide['page']} 页{message}" for message in slide.get("issues", []))
     except Exception as exc:
         result["reopened"] = False
         result["problems"].append(f"PPTX 重开失败: {exc}")
@@ -944,6 +1188,63 @@ def verify_pptx(path, expected_slides=None, expected_slide_count=None):
                 result["problems"].append(
                     f"第 {index + 1} 页图片数 {actual['picture_count']} != 预期 {wanted_images}"
                 )
+            wanted_tables = expected.get("expected_tables")
+            if wanted_tables is None and "tables" in expected:
+                wanted_tables = expected.get("tables")
+            wanted_table_count = expected.get("expected_table_count")
+            if wanted_table_count is None and wanted_tables is not None:
+                wanted_table_count = len(wanted_tables) if isinstance(wanted_tables, list) else None
+            if wanted_table_count is not None and actual["table_count"] != wanted_table_count:
+                result["problems"].append(
+                    f"第 {index + 1} 页表格数 {actual['table_count']} != 预期 {wanted_table_count}"
+                )
+            if wanted_tables is not None:
+                if not isinstance(wanted_tables, list):
+                    result["problems"].append(f"第 {index + 1} 页 expected_tables 不是数组")
+                    wanted_tables = []
+                for table_index, wanted_table in enumerate(wanted_tables):
+                    label = f"第 {index + 1} 页表格 {table_index + 1}"
+                    if table_index >= len(actual["tables"]):
+                        result["problems"].append(f"{label} 不存在")
+                        continue
+                    if not isinstance(wanted_table, dict):
+                        result["problems"].append(f"{label} 预期不是对象")
+                        continue
+                    actual_table = actual["tables"][table_index]
+                    for key in ("rows", "columns"):
+                        if wanted_table.get(key) != actual_table[key]:
+                            result["problems"].append(
+                                f"{label} {key}={actual_table[key]} != 预期 {wanted_table.get(key)}"
+                            )
+                    wanted_cells = wanted_table.get("cells")
+                    if wanted_cells != actual_table["cells"]:
+                        # 继续逐格定位，不把表格压平成整页文本后误判为一致。
+                        if not isinstance(wanted_cells, list):
+                            result["problems"].append(f"{label} cells 预期无效")
+                        else:
+                            for row_index, wanted_row in enumerate(wanted_cells):
+                                if not isinstance(wanted_row, list):
+                                    result["problems"].append(f"{label} 第 {row_index + 1} 行预期无效")
+                                    continue
+                                for column_index, wanted_cell in enumerate(wanted_row):
+                                    try:
+                                        actual_cell = actual_table["cells"][row_index][column_index]
+                                    except IndexError:
+                                        result["problems"].append(f"{label} 单元格 ({row_index + 1},{column_index + 1}) 不存在")
+                                        continue
+                                    if actual_cell != wanted_cell:
+                                        result["problems"].append(
+                                            f"{label} 单元格 ({row_index + 1},{column_index + 1}) 文本不一致"
+                                        )
+                    expected_box = wanted_table.get("expected_box")
+                    if expected_box is not None:
+                        tolerance = wanted_table.get("geometry_tolerance_emu", TABLE_GEOMETRY_TOLERANCE_EMU)
+                        if not isinstance(expected_box, (list, tuple)) or len(expected_box) != 4:
+                            result["problems"].append(f"{label} expected_box 无效")
+                        elif any(abs(actual - wanted) > tolerance for actual, wanted in zip(actual_table["box"], expected_box)):
+                            result["problems"].append(
+                                f"{label} 位置/尺寸 {actual_table['box']} != 预期 {expected_box}（容差 {tolerance} EMU）"
+                            )
         result["content_verified"] = not result["problems"]
     for slide in result["slides"]:
         if slide.get("notes_error"):
@@ -1025,18 +1326,27 @@ def _validate_png(path):
 
 
 def verify_artifacts(pptx, pdf=None, png_dir=None, source=None, expectations=None,
-                     expected_slides=None, template=None):
+                     expected_slides=None, template=None, _allow_implicit_expectations=True):
     expected = None
     problems = []
-    if expectations:
-        data = _load_json(expectations)
-        expected = data.get("slides", data) if isinstance(data, dict) else data
-        if not isinstance(expected, list):
-            raise ValueError("expectations 报告没有 slides 数组")
-    elif source:
-        expected, source_errors = source_expectations(source)
-        problems.extend(source_errors)
-    else:
+    expectations_declared = expectations is not None
+    source_declared = source is not None
+    missing_declared = set()
+    for label, value in (("expectations", expectations), ("source", source)):
+        if value is not None and not Path(value).is_file():
+            missing_declared.add(label)
+            problems.append(f"声明的 {label} 文件不存在或不是文件: {value}")
+    if expectations_declared:
+        if "expectations" not in missing_declared:
+            data = _load_json(expectations)
+            expected = data.get("slides", data) if isinstance(data, dict) else data
+            if not isinstance(expected, list):
+                raise ValueError("expectations 报告没有 slides 数组")
+    elif source_declared:
+        if "source" not in missing_declared:
+            expected, source_errors = source_expectations(source)
+            problems.extend(source_errors)
+    elif _allow_implicit_expectations:
         automatic = Path(pptx).with_suffix(".adaptation.json")
         if automatic.exists():
             data = _load_json(automatic)
@@ -1087,7 +1397,18 @@ def verify_artifacts(pptx, pdf=None, png_dir=None, source=None, expectations=Non
         "visual_qc": None,
         "visual_qc_reason": "程序未执行逐页视觉审查，不能把计划或页数一致写成 visual_qc=true",
         "inheritance": inheritance, "problems": problems,
-        "limitations": ([] if expected is not None else ["未提供源 deck/适配报告，内容完整性未被证明"]),
+        "evidence_scope": {
+            "pptx": "ZIP 完整性、python-pptx 重开、真实 slide 尺寸、逐页 slide.shapes 越界/负尺寸、可读图片 crop 后纵横比",
+            "content": "source/expectations（或独立命令同名 adaptation）提供且可读时核对文本、备注、图片数及表格逐格/行列/位置；声明文件缺失会 partial，否则仅盘点",
+            "pdf": "已声明时核对可读性与实际页数" if pdf is not None else "未声明，未核验",
+            "png": "已声明时核对 PNG 结构、尺寸、有效数量" if png_dir is not None else "未声明，未核验",
+            "excluded": "不把 layout/master 装饰计为 slide shape；不做逐像素或人工视觉一致性声明",
+        },
+        "limitations": ([] if expected is not None else [
+            "声明的 source/expectations 不可用，内容完整性未被证明"
+            if expectations_declared or source_declared
+            else "未提供源 deck/适配报告，内容完整性未被证明"
+        ]),
     }
 
 
@@ -1203,13 +1524,59 @@ def _artifact_path(value, base_dir):
 
 def _declared_result_artifacts(draft):
     result = []
-    for key in ("deck", "export", "template_map", "deviations", "report", "verification", "pptx", "pdf", "png_dir"):
+    for key in ("deck", "export", "template_map", "deviations", "report", "verification", "pptx", "pdf", "png", "png_dir"):
         value = draft.get(key)
         if isinstance(value, str):
             result.append(value)
         elif isinstance(value, dict) and isinstance(value.get("path"), str):
             result.append(value["path"])
     return result
+
+
+def _declared_path(value):
+    if isinstance(value, str) and value:
+        return value
+    if isinstance(value, dict):
+        for key in ("path", "file", "directory", "png_dir"):
+            if isinstance(value.get(key), str) and value[key]:
+                return value[key]
+    return None
+
+
+def _finalize_verification_inputs(draft, base_dir):
+    """只解析 draft 明确声明的验证输入，不猜路径或复用 verification.path。"""
+    pptx = _declared_path(draft.get("deck")) or _declared_path(draft.get("pptx"))
+    pdf = _declared_path(draft.get("pdf"))
+    png_dir = _declared_path(draft.get("png_dir")) or _declared_path(draft.get("png"))
+    export = draft.get("export")
+    export_path = _declared_path(export)
+    if export_path:
+        suffix = Path(export_path).suffix.lower()
+        if suffix == ".pdf" and pdf is None:
+            pdf = export_path
+        elif suffix == ".pptx" and pptx is None:
+            pptx = export_path
+        elif suffix == ".png" and png_dir is None:
+            png_dir = export_path
+    if isinstance(export, dict):
+        pdf = pdf or _declared_path(export.get("pdf"))
+        png_dir = png_dir or _declared_path(export.get("png_dir")) or _declared_path(export.get("png"))
+        pptx = pptx or _declared_path(export.get("pptx")) or _declared_path(export.get("deck"))
+    report = draft.get("report")
+    nested_expectations = report.get("adaptation_report") if isinstance(report, dict) else None
+    expectations = _declared_path(draft.get("adaptation_report")) or _declared_path(nested_expectations)
+    source = _declared_path(draft.get("source"))
+    template = _declared_path(draft.get("template"))
+    expected_slides = draft.get("expected_slides")
+    deck = draft.get("deck")
+    if expected_slides is None and isinstance(deck, dict):
+        expected_slides = deck.get("slide_count")
+    resolve = lambda value: str(_artifact_path(value, base_dir)) if value is not None else None
+    return {
+        "pptx": resolve(pptx), "pdf": resolve(pdf), "png_dir": resolve(png_dir),
+        "source": resolve(source), "expectations": resolve(expectations),
+        "template": resolve(template), "expected_slides": expected_slides,
+    }
 
 
 def finalize_result(case_path, draft_path, output_path):
@@ -1247,16 +1614,48 @@ def finalize_result(case_path, draft_path, output_path):
         artifact_report.append({"path": str(path), "exists": exists, "nonempty_or_directory": nonempty})
         if not nonempty:
             problems.append(f"必需产物不存在或为空: {path}")
+    verification_inputs = _finalize_verification_inputs(draft, base_dir)
+    prior_verification = draft.get("verification")
+    if verification_inputs["pptx"] is None:
+        problems.append("draft 未声明 PPTX（deck.path/pptx）；真实 PPTX 始终必需")
+        verification = {
+            "ok": False, "status": "partial",
+            "problems": ["没有可独立复验的 PPTX 路径"], "visual_qc": None,
+        }
+    else:
+        try:
+            # 不信任 draft.verification：finalize 每次直接调用同一独立验证实现。
+            verification = verify_artifacts(**verification_inputs, _allow_implicit_expectations=False)
+        except Exception as exc:
+            verification = {
+                "ok": False, "status": "partial",
+                "problems": [f"verify-artifacts 独立复验异常: {exc}"], "visual_qc": None,
+            }
+    verification["finalize_evidence"] = {
+        "method": "finalize 内部直接调用 verify_artifacts，覆盖 draft 自报 verification",
+        "declared_inputs": verification_inputs,
+        "required_pptx": True,
+        "scope": "实际 PPTX 必需；draft 显式声明的 source/expectations/template/expected_slides 与 PDF/PNG 同步核验；不猜测未声明路径，证据范围详见 verification.evidence_scope",
+    }
+    # 保留 draft 的外部报告路径以满足既有契约，但明确本次证据在内联结果中。
+    prior_path = _declared_path(prior_verification)
+    if prior_path:
+        verification["path"] = prior_path
+        verification["path_scope"] = "draft 声明的外部报告路径；本次 finalize 独立复验证据以当前内联 verification 为准"
+    if not verification.get("ok", False):
+        detail = "；".join(str(item) for item in verification.get("problems", [])[:5])
+        problems.append("独立 verify-artifacts 核验失败" + (f": {detail}" if detail else ""))
+    result = dict(draft)
+    result["case_id"] = case_id
+    result["verification"] = verification
     for field in fields:
-        if not _field_present(draft, field):
+        if not _field_present(result, field):
             problems.append(f"result draft 缺 output_contract 必需字段: {field}")
     if status == "success":
         for container, key in ((draft.get("deck"), "inheritance_ok"), (draft.get("export"), "render_ok"),
                                (draft.get("export"), "matches_pptx"), (draft, "render_ok")):
             if isinstance(container, dict) and container.get(key) is False:
                 problems.append(f"draft 声明 success 但 {key}=false")
-    result = dict(draft)
-    result["case_id"] = case_id
     if problems:
         result["status"] = "partial"
     elif status == "success":
@@ -1274,7 +1673,7 @@ def finalize_result(case_path, draft_path, output_path):
     result["finalization"] = {
         "contract_recognized": recognized, "required_fields": fields,
         "artifacts": artifact_report, "problems": problems,
-        "checks": "case_id 原样一致、status 显式、契约可识别、字段齐全、产物实际存在且非空",
+        "checks": "case_id 原样一致、status 显式、契约可识别、字段齐全、产物实际存在且非空、真实 PPTX 及 draft 显式声明的验证输入经 verify-artifacts 独立复验",
         "reread_verified": False,
     }
     _write_json(output_path, result)

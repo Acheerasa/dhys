@@ -134,6 +134,89 @@ class VisualizationCliTests(unittest.TestCase):
             image.verify()
         self.assertTrue((self.output / "sqlite.pdf").is_file())
 
+    def test_append_preserves_two_real_charts_and_finalizes(self):
+        self.chart()
+        self.run_cli(
+            "chart", "--data", self.data, "--type", "histogram", "--x", "x",
+            "--out", self.output / "fig2.png", "--pdf", self.output / "fig2.pdf",
+            "--case", self.case, "--draft", self.draft, "--append")
+
+        draft = json.loads(self.draft.read_text(encoding="utf-8"))
+        self.assertEqual(draft["case_id"], "vis-e2e")
+        self.assertEqual(draft["status"], "success")
+        self.assertEqual(len(draft["figures"]), 4)
+        self.assertEqual(len(draft["evidence"]), 8)
+        self.assertEqual(len(draft["chart_runs"]), 2)
+        self.assertEqual([run["chart_selection"]["chosen"] for run in draft["chart_runs"]],
+                         ["scatter", "histogram"])
+        self.assertEqual([run["figure_name"] for run in draft["chart_runs"]], ["fig.png", "fig2.png"])
+        self.assertEqual(len(draft["chart_selection"]["per_chart"]), 2)
+        self.assertEqual(len(draft["data_summary"]["per_chart"]), 2)
+        self.assertIn("fig.png", draft["caption"])
+        self.assertIn("fig2.png", draft["caption"])
+        self.assertIn("\n\n", draft["caption"])
+        self.assertEqual(draft["readability"]["grayscale_check"], "failed_color_only")
+        self.assertEqual(draft["readability"]["overall"], "redundant_encoding_applied")
+        artifact_paths = [entry["path"] for entry in draft["figures"] + draft["evidence"]]
+        self.assertEqual(len(artifact_paths), len(set(artifact_paths)))
+        for stem in ("fig", "fig2"):
+            for suffix in (".png", ".pdf", "_plot.py", "_data.csv", "_plot_data.json",
+                           "_caption.md", "_invocation.json"):
+                path = self.output / f"{stem}{suffix}"
+                self.assertTrue(path.is_file(), path.name)
+                self.assertGreater(path.stat().st_size, 0)
+            with Image.open(self.output / f"{stem}.png") as image:
+                image.verify()
+
+        finalized = self.run_cli("finalize", "--case", self.case, "--draft", self.draft,
+                                 "--output", self.result)
+        result = json.loads(finalized.stdout)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(len(result["figures"]), 4)
+        self.assertEqual(len(result["chart_runs"]), 2)
+        self.assertTrue(result["finalization"]["reread_verified"])
+
+    def test_append_case_conflict_preserves_existing_draft_and_figure(self):
+        self.chart()
+        old_draft = self.draft.read_bytes()
+        old_figure = (self.output / "fig.png").read_bytes()
+        other_case = self.root / "other_case.json"
+        other_case.write_text(json.dumps({"case_id": "different-case",
+                                          "output_contract": json.loads(self.case.read_text(encoding="utf-8"))["output_contract"]}),
+                              encoding="utf-8")
+        completed = self.run_cli(
+            "chart", "--data", self.data, "--type", "histogram", "--x", "x",
+            "--out", self.output / "other.png", "--pdf", self.output / "other.pdf",
+            "--case", other_case, "--draft", self.draft, "--append", expected=2)
+        self.assertIn("case_id", completed.stderr)
+        self.assertEqual(self.draft.read_bytes(), old_draft)
+        self.assertEqual((self.output / "fig.png").read_bytes(), old_figure)
+        self.assertFalse((self.output / "other.png").exists())
+        self.run_cli("finalize", "--case", self.case, "--draft", self.draft, "--output", self.result)
+
+    def test_append_duplicate_paths_fail_without_overwriting(self):
+        self.chart()
+        old_draft = self.draft.read_bytes()
+        old_figure = (self.output / "fig.png").read_bytes()
+        completed = self.run_cli(
+            "chart", "--data", self.data, "--type", "histogram", "--x", "x",
+            "--out", self.output / "fig.png", "--pdf", self.output / "fig.pdf",
+            "--case", self.case, "--draft", self.draft, "--append", expected=2)
+        self.assertIn("duplicate artifact path", completed.stderr)
+        self.assertEqual(self.draft.read_bytes(), old_draft)
+        self.assertEqual((self.output / "fig.png").read_bytes(), old_figure)
+
+    def test_chart_without_append_keeps_overwrite_default(self):
+        self.chart()
+        self.run_cli(
+            "chart", "--data", self.data, "--type", "histogram", "--x", "x",
+            "--out", self.output / "fig.png", "--pdf", self.output / "fig.pdf",
+            "--case", self.case, "--draft", self.draft)
+        draft = json.loads(self.draft.read_text(encoding="utf-8"))
+        self.assertEqual(draft["chart_selection"]["chosen"], "histogram")
+        self.assertEqual(len(draft["figures"]), 2)
+        self.assertNotIn("chart_runs", draft)
+
     def test_recommendation_writes_no_result_and_t_df_is_exact(self):
         self.run_cli("chart", "--purpose", "correlation", "--structure", "two_continuous")
         self.assertFalse((Path.cwd() / "result.json").exists() if Path.cwd() == self.root else False)

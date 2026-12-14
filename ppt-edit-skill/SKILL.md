@@ -17,8 +17,8 @@ description: >-
 运行时可使用 `office-renderer`（PPTX→PDF/PNG）、`scientific-python`、`pdf-text-tool`、`pdf-render-tool`、`latex-compiler`。工具是否存在以本次环境实测为准；**不得用推理或计划替代二进制产物**。如果运行时缺少 `python-pptx`，Agent 可按题面环境权限执行 `python -m pip install python-pptx` 后重试；脚本自身绝不自动安装。安装或网络失败才将相应 PPTX 集成标为 `partial`。本仓库本地测试环境实测未安装 `python-pptx`，因此本地集成测试按条件 skip，这不是运行时的绝对安装禁令。
 
 - **生成/编辑 PPTX**：优先使用起始 deck + 本助手的 `apply`；没有起始 deck 时，用下述 `build` 从 `pages` 大纲生成真实可编辑稿。`python-pptx` 不可用时，`inspect-pptx`/`build`/`apply`/`diff-pptx` 会明确失败，不能声称已生成或修改 PPTX。
-- **能力边界**：`apply` 只允许 `set_text` 和 `set_notes`，按 `slide_id`、`shape_id`（文本操作）及 `expected_old_text`/`expected_old_notes` 精确前置校验；全部操作通过后才修改，保存后重开并检查非目标页。它不是任意 PPT 自动化接口。slide-level shape/placeholder 补槽位只是修改该页实例，**不等于也不允许借此改 layout/master**。
-- **诊断不碰最终结果**：`validate`、`evidence`、`figure-plan`、`diff`、`inspect-pptx`、`build`、`apply`、`snapshot`、`diff-pptx`、`rollback`、`verify-artifacts` 只输出自己的报告，均不会隐式覆盖 `/app/output/result.json`，也绝不默认 `success`；`build` 只写指定 deck 和可选 build report。
+- **能力边界**：`apply` 只允许 `set_text`、`set_notes` 和 guarded `replace_image`。文本/备注按 `slide_id`、必要的 `shape_id` 及 `expected_old_text`/`expected_old_notes` 精确前置校验；图片按 `slide_id + shape_id + expected_old_sha256` 定位现有顶层图片，`new_image` 必须真实存在且能被 python-pptx 解析。全部操作（含新图读取）通过后才修改，保存后重开核对目标内容/图片 hash/几何并检查非目标页。任一操作失败都不替换 `--out`。它不是任意 PPT 自动化接口；`replace_image` 不支持 group 内或不可读链接图片，也不承诺保留裁剪、特效、动画等复杂属性。slide-level shape/placeholder 补槽位只是修改该页实例，**不等于也不允许借此改 layout/master**。
+- **诊断不碰最终结果**：`validate`、`evidence`、`figure-plan`、`diff`、`inspect-pptx`、`build`、`apply`、`snapshot`、`diff-pptx`、`rollback`、`verify-artifacts` 只输出自己的报告，均不会隐式覆盖 `/app/output/result.json`，也绝不默认 `success`；`build` 只写指定 deck 和可选 build report。`build`/`apply`/`verify-artifacts` 已生成明确 `ok=false` 的报告时仍正常输出/落盘该报告，但 CLI 返回 1；参数、依赖或操作异常返回 2。`finalize` 语义不变，交付草稿为 `partial` 本身不触发上述诊断命令退出码规则。
 - 本 Skill 安装在 `/skills/weekly-skill/`，脚本为 `/skills/weekly-skill/scripts/deckedit.py`。在 Bash 中实际执行：
 
 ```bash
@@ -59,7 +59,7 @@ python /skills/weekly-skill/scripts/deckedit.py build \
 }
 ```
 
-正文用 `points` 字符串数组或 `body` 字符串/字符串数组，二选一；`notes`、`images` 可省略。布局可用真实 `layout` 名称，或明确的零基整数 `layout_index`，二选一。未指定时扫描真实布局的标题/正文占位符择优，选择依据写入 report，**不假定 `layout[1]`**。有模板时删除模板示例页但保留 layouts/masters；缺标题/正文槽位时在该页补文本框。只有真实存在的图片才插入并 contain 等比缩放；缺图记入 `deviations` 且 `ok=false`。保存后重开逐页核对页数、标题、正文、图片数和 notes，任何遗漏都不得报 `ok`。
+正文用 `points` 字符串数组或 `body` 字符串/字符串数组，二选一；`notes`、`images` 可省略。布局可用真实 `layout` 名称，或明确的零基整数 `layout_index`，二选一。未指定时扫描真实布局的标题/正文占位符择优，选择依据写入 report，**不假定 `layout[1]`**。有模板时删除模板示例页但保留 layouts/masters；缺标题/正文槽位时在该页补文本框。只有真实存在的图片才插入并 contain 等比缩放；缺图记入 `deviations` 且 `ok=false`。只要本页请求图片，无论正文是 placeholder 还是 fallback，都会把其实际 `left/top/width/height` 调整到左侧内容区并将旋转置 0，图片放入右侧网格；调整记录于 `geometry_fixes` 和正文 `geometry_fix`。保存后重开逐页核对页数、标题、正文、图片数、notes 及正文—图片轴对齐包围盒；重叠、旋转或几何缺失记入 `deviations`（如 `body_image_overlap`），成功的预防性 fix 本身不令 `ok=false`，任何未修复遗漏都不得报 `ok`。
 
 ```bash
 # 生成后立刻保留真实基线；后续 apply 等修改均与它做语义 diff。
@@ -80,19 +80,24 @@ python /skills/weekly-skill/scripts/deckedit.py inspect-pptx /input/start.pptx -
 python /skills/weekly-skill/scripts/deckedit.py apply \
   --deck /input/start.pptx \
   --operations /app/work/operations.json \
-  --out /app/output/deck.pptx
+  --out /app/output/deck.pptx \
+  --report /app/work/apply.json
 ```
 
-`/app/work/operations.json` 示例（旧文本必须完全相等；目标不支持文本或 ID 不存在则整批拒绝）：
+`/app/work/operations.json` 示例（旧文本必须完全相等；目标类型不对、hash 不符、新图不可读或 ID 不存在则整批拒绝）：
 
 ```json
 {"operations": [
   {"op": "set_text", "slide_id": 256, "shape_id": 2,
    "expected_old_text": "旧标题", "new_text": "新标题"},
   {"op": "set_notes", "slide_id": 257,
-   "expected_old_notes": "旧备注", "new_notes": "新备注"}
+   "expected_old_notes": "旧备注", "new_notes": "新备注"},
+  {"op": "replace_image", "slide_id": 258, "shape_id": 5,
+   "expected_old_sha256": "<现有图片的64位SHA256>", "new_image": "assets/replacement.png"}
 ]}
 ```
+
+`new_image` 相对 operations 文件所在目录解析。替换采用 `add_picture` 新增、等比 contain 到旧图原始包围盒并居中、移动新 XML 到旧图 z-order、再删除旧 shape 的顺序；旧 `left/top/width/height` 是保留的 containment box，新图宽高比不同则实际 shape 会在框内缩小，而不是拉伸。原 shape_id 会变化，report 的 `image_replacements` 明确记录 old/new shape_id、hash、原始框和重开后的实际几何；rotation 保留，目标页其他 shape 和非目标页不得变化。它只处理页面顶层普通图片，不改 layout/master，也不是任意关系/媒体部件编辑器。
 
 每轮修改前做真实快照。版本目录中含 `deck.pptx` 和 `manifest.json`，manifest 记录 SHA256、大小和 `delivery`/`delivery_version`；只有最终交付快照使用 `--delivery`。
 
@@ -122,7 +127,7 @@ python /skills/weekly-skill/scripts/deckedit.py verify-artifacts \
   --require-pdf --require-png --out /app/output/verification.json
 ```
 
-该命令重开 PPTX、执行 ZIP CRC、解析页数/文本/notes，并核对 PDF 页数及 PNG 数量/基本格式。无 `python-pptx` 时使用标准库 ZIP/XML 后端，PDF 页数为正则结构计数（压缩对象流可能无法识别，保守报错）。`render_ok`/`matches_pptx` 只由上述实测得出；`visual_qc` 不会被结构检查或计划自报置真，仍须逐页视觉检查。依赖、导出、渲染或视觉检查失败/未做时，最终状态必须 `partial`，写明原因。
+该命令重开 PPTX、执行 ZIP CRC、解析页数/文本/notes，并核对 PDF 页数及 PNG 数量/基本格式。无 `python-pptx` 时使用标准库 ZIP/XML 后端。PDF 页数按 `pypdf → PyMuPDF(fitz) → pdfinfo` 顺序使用当前已有后端，并记录每次尝试；全部不可用时才回退到未压缩 `/Type /Page` 正则扫描，报告 `page_count_method/page_count_limitation`。该回退不能解析压缩对象流，找不到页对象会 `ok=false`，不得把 0 当作真实页数；脚本不跨 Skill 调用实现，也不自动安装 PDF 依赖。`render_ok`/`matches_pptx` 只由上述实测得出；`visual_qc` 不会被结构检查或计划自报置真，仍须逐页视觉检查。依赖、导出、渲染或视觉检查失败/未做时，最终状态必须 `partial`，写明原因。
 
 ## 何时使用
 

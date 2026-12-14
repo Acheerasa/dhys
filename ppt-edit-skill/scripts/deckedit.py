@@ -14,6 +14,7 @@ import argparse
 import copy
 import datetime as _datetime
 import hashlib
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -21,6 +22,7 @@ import posixpath
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
@@ -518,16 +520,20 @@ def _shape_map(slide):
     return result
 
 
-def _validate_apply_diff(diff, operations):
+def _validate_apply_diff(diff, operations, image_replacements=None):
+    """只允许声明的文本/备注变化，以及 replace_image 明确的一对一 shape 替换。"""
     targets = {}
     for op in operations:
         sid = _required_int(op, "slide_id")
+        target = targets.setdefault(sid, {"notes": False, "shape_ids": set()})
         if op["op"] == "set_text":
-            targets.setdefault(sid, {"notes": False, "shape_ids": set()})["shape_ids"].add(
-                _required_int(op, "shape_id")
-            )
-        else:
-            targets.setdefault(sid, {"notes": False, "shape_ids": set()})["notes"] = True
+            target["shape_ids"].add(_required_int(op, "shape_id"))
+        elif op["op"] == "set_notes":
+            target["notes"] = True
+    replacements_by_slide = {}
+    for item in image_replacements or []:
+        replacements_by_slide.setdefault(item["slide_id"], []).append(item)
+        targets.setdefault(item["slide_id"], {"notes": False, "shape_ids": set()})
     if diff["slides"]["added"] or diff["slides"]["removed"] or diff["slides"]["reordered"] or diff["dimensions"]:
         raise ValueError("保存后重开发现非目标页面结构变化，已拒绝交付")
     for slide in diff["slides"]["changed"]:
@@ -537,16 +543,120 @@ def _validate_apply_diff(diff, operations):
         allowed_slide_fields = {"notes"} if targets[sid]["notes"] else set()
         if set(slide["fields"]) - allowed_slide_fields:
             raise ValueError(f"slide_id={sid} 出现未授权 layout/master/identity/notes 变化")
+        replacements = replacements_by_slide.get(sid, [])
+        expected_added = {item["new_shape_id"] for item in replacements}
+        expected_removed = {item["old_shape_id"] for item in replacements}
         shapes = slide["shapes"]
-        if shapes["added"] or shapes["removed"]:
-            raise ValueError(f"slide_id={sid} 出现未授权 shape 增删")
+        actual_added = {item["shape_id"] for item in shapes["added"]}
+        actual_removed = {item["shape_id"] for item in shapes["removed"]}
+        if actual_added != expected_added or actual_removed != expected_removed:
+            raise ValueError(
+                f"slide_id={sid} 出现未授权 shape 增删："
+                f"新增 {sorted(actual_added)}，删除 {sorted(actual_removed)}"
+            )
         for shape in shapes["changed"]:
             if shape["shape_id"] not in targets[sid]["shape_ids"] or set(shape["fields"]) - {"text"}:
                 raise ValueError(f"slide_id={sid} 出现未授权 shape 变化")
 
 
+def _replacement_image(raw_path, base_dir):
+    """读取并解析新图，返回固定字节，避免前置校验后文件被替换的 TOCTOU。"""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError("replace_image.new_image 必须是非空图片路径字符串")
+    path = Path(raw_path).expanduser()
+    if not path.is_absolute():
+        path = Path(base_dir) / path
+    if not path.is_file():
+        raise ValueError(f"replace_image 新图片不存在或不是文件：{path}")
+    try:
+        blob = path.read_bytes()
+        if not blob:
+            raise ValueError("图片文件为空")
+        # 用 python-pptx 自己的图片解析器做前置校验；不安装其他依赖。
+        from pptx.parts.image import Image
+
+        parsed = Image.from_file(io.BytesIO(blob))
+        native_width, native_height = parsed.size
+        if native_width <= 0 or native_height <= 0:
+            raise ValueError("图片像素尺寸无效")
+    except Exception as exc:
+        raise ValueError(f"replace_image 新图片不可读或格式不受支持：{path}: {exc}") from exc
+    return {
+        "path": raw_path,
+        "resolved_path": str(path.resolve()),
+        "blob": blob,
+        "sha256": hashlib.sha256(blob).hexdigest(),
+        "native_width": int(native_width),
+        "native_height": int(native_height),
+    }
+
+
+def _picture_sha256(shape):
+    if int(getattr(shape, "shape_type", -1)) != 13:
+        raise ValueError("replace_image 目标必须是现有图片 shape")
+    try:
+        return hashlib.sha256(shape.image.blob).hexdigest()
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError("replace_image 目标图片不可读（可能是链接图片）") from exc
+
+
+def _contain_picture(picture, box):
+    left, top, width, height = box
+    native_width, native_height = int(picture.width), int(picture.height)
+    if native_width <= 0 or native_height <= 0 or width <= 0 or height <= 0:
+        raise ValueError("图片或目标框尺寸无效")
+    scale = min(width / native_width, height / native_height)
+    picture.width = max(1, int(native_width * scale))
+    picture.height = max(1, int(native_height * scale))
+    picture.left = int(left + (width - picture.width) / 2)
+    picture.top = int(top + (height - picture.height) / 2)
+    return picture
+
+
+def _replace_picture(slide, old_shape, image):
+    """先新增并 contain，再把新 XML 移到旧图层级位置，最后删除旧 shape。"""
+    old_geometry = _geometry(old_shape)
+    old_sha256 = _picture_sha256(old_shape)
+    names = ("left", "top", "width", "height")
+    if any(old_geometry.get(name) is None for name in names):
+        raise ValueError("replace_image 旧图片缺少完整几何，无法安全替换")
+    box = tuple(int(old_geometry[name]) for name in names)
+    if box[2] <= 0 or box[3] <= 0:
+        raise ValueError("replace_image 旧图片位置/尺寸无效")
+    picture = slide.shapes.add_picture(io.BytesIO(image["blob"]), 0, 0)
+    try:
+        _contain_picture(picture, box)
+        if old_geometry.get("rotation") is not None:
+            picture.rotation = old_geometry["rotation"]
+        picture.name = old_shape.name
+        old_element = old_shape._element
+        parent = old_element.getparent()
+        old_index = parent.index(old_element)
+        new_element = picture._element
+        new_element.getparent().remove(new_element)
+        parent.insert(old_index, new_element)
+        parent.remove(old_element)
+    except Exception:
+        # 任一替换失败都不会保存本批；同时尽量恢复内存中的旧图。
+        new_element = picture._element
+        if new_element.getparent() is not None:
+            new_element.getparent().remove(new_element)
+        raise
+    return {
+        "old_shape_id": int(old_shape.shape_id),
+        "new_shape_id": int(picture.shape_id),
+        "old_sha256": old_sha256,
+        "new_sha256": image["sha256"],
+        "original_box": dict(old_geometry),
+        "new_geometry": _geometry(picture),
+        "fit": "contain",
+        "new_image": image["path"],
+        "resolved_new_image": image["resolved_path"],
+    }
+
+
 def apply_operations(deck_path, operations_path, out_path):
-    deck_path, out_path = Path(deck_path), Path(out_path)
+    deck_path, operations_path, out_path = Path(deck_path), Path(operations_path), Path(out_path)
     if not deck_path.is_file():
         raise FileNotFoundError(f"起始 PPTX 不存在：{deck_path}")
     if deck_path.resolve() == out_path.resolve():
@@ -558,25 +668,34 @@ def apply_operations(deck_path, operations_path, out_path):
     resolved = []
     seen_targets = set()
 
-    # 全部前置校验完成后才修改内存对象，避免部分应用。
+    # 包括新图片读取/解析在内的全部前置校验完成后才修改内存对象。
     for index, op in enumerate(operations):
-        if not isinstance(op, dict) or op.get("op") not in ("set_text", "set_notes"):
-            raise ValueError(f"operations[{index}] 仅支持 set_text / set_notes")
+        if not isinstance(op, dict) or op.get("op") not in ("set_text", "set_notes", "replace_image"):
+            raise ValueError(f"operations[{index}] 仅支持 set_text / set_notes / replace_image")
         sid = _required_int(op, "slide_id")
         if sid not in slides:
             raise ValueError(f"operations[{index}] 找不到 slide_id={sid}")
         slide = slides[sid]
-        if op["op"] == "set_text":
+        details = None
+        if op["op"] in ("set_text", "replace_image"):
             shape_id = _required_int(op, "shape_id")
             target_key = (sid, "shape", shape_id)
             shapes = _shape_map(slide)
             if shape_id not in shapes:
                 raise ValueError(f"operations[{index}] 找不到 slide_id={sid} shape_id={shape_id}")
             shape = shapes[shape_id]
-            if not getattr(shape, "has_text_frame", False):
-                raise ValueError(f"operations[{index}] 目标 shape 不支持文本")
-            old_value = shape.text
-            expected_key, new_key = "expected_old_text", "new_text"
+            if op["op"] == "set_text":
+                if not getattr(shape, "has_text_frame", False):
+                    raise ValueError(f"operations[{index}] 目标 shape 不支持文本")
+                old_value = shape.text
+                expected_key, new_key = "expected_old_text", "new_text"
+            else:
+                # 组合形状的坐标和组 extents 会联动，当前明确拒绝以避免牵连其他 shape。
+                top_level = {int(item.shape_id) for item in slide.shapes}
+                if shape_id not in top_level:
+                    raise ValueError(f"operations[{index}] replace_image 暂不支持 group 内图片")
+                old_value = _picture_sha256(shape)
+                expected_key, new_key = "expected_old_sha256", "new_image"
         else:
             target_key = (sid, "notes")
             shape = None
@@ -587,22 +706,40 @@ def apply_operations(deck_path, operations_path, out_path):
         seen_targets.add(target_key)
         if expected_key not in op or new_key not in op:
             raise ValueError(f"operations[{index}] 必须提供 {expected_key} 和 {new_key}")
-        if not isinstance(op[expected_key], str) or not isinstance(op[new_key], str):
-            raise ValueError(f"operations[{index}] 的文本字段必须是字符串")
-        if old_value != op[expected_key]:
-            raise ValueError(
-                f"operations[{index}] 前置校验失败：{expected_key} 与当前内容不完全一致"
-            )
-        resolved.append((op, slide, shape))
+        if op["op"] == "replace_image":
+            if not isinstance(op[expected_key], str) or not re.fullmatch(
+                r"[0-9a-fA-F]{64}", op[expected_key]
+            ):
+                raise ValueError(f"operations[{index}].expected_old_sha256 必须是 64 位 SHA256 字符串")
+            if old_value != op[expected_key].lower():
+                raise ValueError(
+                    f"operations[{index}] 前置校验失败：expected_old_sha256 与当前图片不一致"
+                )
+            details = _replacement_image(op[new_key], operations_path.parent)
+        else:
+            if not isinstance(op[expected_key], str) or not isinstance(op[new_key], str):
+                raise ValueError(f"operations[{index}] 的文本字段必须是字符串")
+            if old_value != op[expected_key]:
+                raise ValueError(
+                    f"operations[{index}] 前置校验失败：{expected_key} 与当前内容不完全一致"
+                )
+        resolved.append((op, slide, shape, details))
 
-    for op, slide, shape in resolved:
+    image_replacements = []
+    replacement_by_target = {}
+    for op, slide, shape, details in resolved:
         if op["op"] == "set_text":
             shape.text = op["new_text"]
-        else:
+        elif op["op"] == "set_notes":
             frame = slide.notes_slide.notes_text_frame
             if frame is None:
                 raise ValueError("目标 notes slide 没有可写 notes_text_frame")
             frame.text = op["new_notes"]
+        else:
+            record = _replace_picture(slide, shape, details)
+            record["slide_id"] = _required_int(op, "slide_id")
+            image_replacements.append(record)
+            replacement_by_target[(record["slide_id"], record["old_shape_id"])] = record
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     temp = out_path.with_name(out_path.stem + ".tmp-" + uuid.uuid4().hex + ".pptx")
@@ -610,20 +747,36 @@ def apply_operations(deck_path, operations_path, out_path):
         prs.save(str(temp))
         reopened = _pptx_presentation(temp)
         reopened_slides = {int(slide.slide_id): slide for slide in reopened.slides}
-        for op, _, _ in resolved:
+        for op, _, _, _ in resolved:
             sid = _required_int(op, "slide_id")
             if op["op"] == "set_text":
                 shape_id = _required_int(op, "shape_id")
                 actual = _shape_map(reopened_slides[sid])[shape_id].text
                 expected = op["new_text"]
-            else:
+                if actual != expected:
+                    raise ValueError(f"保存后重开校验失败：slide_id={sid} 目标文本不一致")
+            elif op["op"] == "set_notes":
                 actual = _slide_notes(reopened_slides[sid])
                 expected = op["new_notes"]
-            if actual != expected:
-                raise ValueError(f"保存后重开校验失败：slide_id={sid} 目标内容不一致")
+                if actual != expected:
+                    raise ValueError(f"保存后重开校验失败：slide_id={sid} 目标备注不一致")
+            else:
+                old_shape_id = _required_int(op, "shape_id")
+                record = replacement_by_target[(sid, old_shape_id)]
+                shapes = _shape_map(reopened_slides[sid])
+                new_shape = shapes.get(record["new_shape_id"])
+                if new_shape is None or old_shape_id in shapes:
+                    raise ValueError(f"保存后重开校验失败：slide_id={sid} 图片 shape 替换不完整")
+                actual_hash = _picture_sha256(new_shape)
+                if actual_hash != record["new_sha256"]:
+                    raise ValueError(f"保存后重开校验失败：slide_id={sid} 新图片 SHA256 不一致")
+                if _geometry(new_shape) != record["new_geometry"]:
+                    raise ValueError(f"保存后重开校验失败：slide_id={sid} 新图片几何不一致")
+                record["reopened_sha256"] = actual_hash
+                record["reopened_geometry"] = _geometry(new_shape)
         after = inspect_presentation(reopened, temp)
         semantic_diff = diff_inspections(before, after)
-        _validate_apply_diff(semantic_diff, operations)
+        _validate_apply_diff(semantic_diff, operations, image_replacements)
         os.replace(temp, out_path)
         after["path"] = str(out_path.resolve())
         after["sha256"] = _sha256(out_path)
@@ -631,11 +784,13 @@ def apply_operations(deck_path, operations_path, out_path):
         if temp.exists():
             temp.unlink()
     return {
+        "ok": True,
         "deck": str(out_path.resolve()),
         "sha256": _sha256(out_path),
         "operations_applied": len(operations),
         "reopened_verified": True,
         "non_target_slides_unchanged": True,
+        "image_replacements": image_replacements,
         "diff": semantic_diff,
     }
 
@@ -790,6 +945,51 @@ def _remove_template_slides(prs):
     return count
 
 
+def _build_body_area(prs, has_images):
+    """有图时正文始终使用左侧内容框；无图时保留原有宽正文布局。"""
+    width, height = int(prs.slide_width), int(prs.slide_height)
+    body_width = 0.52 if has_images else 0.86
+    return (
+        int(width * 0.07),
+        int(height * 0.22),
+        int(width * body_width),
+        int(height * 0.66),
+    )
+
+
+def _build_image_area(prs):
+    width, height = int(prs.slide_width), int(prs.slide_height)
+    return (int(width * 0.63), int(height * 0.22), int(width * 0.30), int(height * 0.66))
+
+
+def _set_shape_area(shape, area):
+    shape.left, shape.top, shape.width, shape.height = (int(value) for value in area)
+
+
+def _fix_build_body_geometry(body, prs, has_images, body_fallback):
+    if not has_images:
+        return None
+    # 无论正文来自 placeholder 还是 fallback，都显式设置实际几何，不能只缩窄 fallback。
+    before_geometry = _geometry(body)
+    expected_area = _build_body_area(prs, True)
+    _set_shape_area(body, expected_area)
+    body.rotation = 0
+    after_geometry = _geometry(body)
+    return {
+        "reason": "有图片时将正文限制在左侧内容区，图片使用右侧网格",
+        "placeholder": not body_fallback,
+        "fallback_textbox": body_fallback,
+        "before": before_geometry,
+        "expected_area": {
+            "left": expected_area[0], "top": expected_area[1],
+            "width": expected_area[2], "height": expected_area[3],
+        },
+        "after": after_geometry,
+        "changed": before_geometry != after_geometry,
+        "verification_method": "保存后重开，比较正文与图片的轴对齐 EMU 包围盒；正文/新图旋转为 0",
+    }
+
+
 def _add_build_text(slide, prs, page):
     width, height = int(prs.slide_width), int(prs.slide_height)
     title = slide.shapes.title
@@ -807,10 +1007,7 @@ def _add_build_text(slide, prs, page):
     )
     body_fallback = body is None
     if body_fallback:
-        body_width = 0.52 if page["images"] else 0.86
-        body = slide.shapes.add_textbox(
-            int(width * 0.07), int(height * 0.22), int(width * body_width), int(height * 0.66)
-        )
+        body = slide.shapes.add_textbox(*_build_body_area(prs, bool(page["images"])))
     body.name = "Build Body"
     body.text = page["body"]
     return title, body, title_fallback, body_fallback
@@ -818,24 +1015,17 @@ def _add_build_text(slide, prs, page):
 
 def _add_contained_picture(slide, image_path, box):
     """先读真实图片的原始尺寸，再用同一比例缩放并居中到目标框。"""
-    left, top, width, height = box
     picture = slide.shapes.add_picture(str(image_path), 0, 0)
-    native_width, native_height = int(picture.width), int(picture.height)
-    if native_width <= 0 or native_height <= 0 or width <= 0 or height <= 0:
-        raise ValueError(f"图片或目标框尺寸无效：{image_path}")
-    scale = min(width / native_width, height / native_height)
-    picture.width = max(1, int(native_width * scale))
-    picture.height = max(1, int(native_height * scale))
-    picture.left = int(left + (width - picture.width) / 2)
-    picture.top = int(top + (height - picture.height) / 2)
-    return picture
+    try:
+        return _contain_picture(picture, box)
+    except ValueError as exc:
+        raise ValueError(f"图片或目标框尺寸无效：{image_path}") from exc
 
 
 def _add_build_images(slide, prs, images):
     if not images:
         return
-    width, height = int(prs.slide_width), int(prs.slide_height)
-    area = (int(width * 0.63), int(height * 0.22), int(width * 0.30), int(height * 0.66))
+    area = _build_image_area(prs)
     columns = 1 if len(images) == 1 else 2
     rows = (len(images) + columns - 1) // columns
     gap = int(min(area[2], area[3]) * 0.04)
@@ -852,6 +1042,79 @@ def _add_build_images(slide, prs, images):
 
 def _inspection_image_count(slide):
     return sum(len(shape.get("images", [])) for shape in _flatten_shapes(slide.get("shapes", [])).values())
+
+
+def _axis_aligned_box(shape):
+    geometry = shape.get("geometry", {})
+    names = ("left", "top", "width", "height")
+    if any(not isinstance(geometry.get(name), int) for name in names):
+        return None
+    left, top, width, height = (geometry[name] for name in names)
+    if width <= 0 or height <= 0:
+        return None
+    return left, top, left + width, top + height
+
+
+def _boxes_overlap(first, second):
+    """轴对齐包围盒相交；仅边缘相接不算覆盖。build 新图旋转固定为 0。"""
+    if first is None or second is None:
+        return False
+    return first[0] < second[2] and first[2] > second[0] and first[1] < second[3] and first[3] > second[1]
+
+
+def _verify_built_geometry(page, shapes, deviations):
+    body_check = page["body"]
+    fix = body_check.get("geometry_fix")
+    if not fix:
+        return
+    body_shape = shapes.get(body_check["shape_id"], {})
+    body_geometry = body_shape.get("geometry")
+    body_check["actual_geometry"] = body_geometry
+    expected = fix["expected_area"]
+    geometry_matches = all(body_geometry and body_geometry.get(name) == expected[name] for name in expected)
+    geometry_matches = geometry_matches and body_geometry.get("rotation", 0) in (0, None)
+    body_check["geometry_matches_left_area"] = geometry_matches
+    if not geometry_matches:
+        deviations.append({
+            "page": page["page"], "kind": "body_geometry",
+            "expected": expected, "actual": body_geometry, "fix": fix,
+        })
+    body_box = _axis_aligned_box(body_shape)
+    checks = []
+    for item in page["images"].get("items", []):
+        if not item.get("inserted"):
+            continue
+        picture = shapes.get(item.get("shape_id"), {})
+        picture_box = _axis_aligned_box(picture)
+        check = {
+            "shape_id": item.get("shape_id"),
+            "picture_geometry": picture.get("geometry"),
+            "body_geometry": body_geometry,
+            "overlap": _boxes_overlap(body_box, picture_box),
+            "geometry_available": body_box is not None and picture_box is not None,
+            "rotation_zero": picture.get("geometry", {}).get("rotation", 0) in (0, None),
+        }
+        checks.append(check)
+        if not check["rotation_zero"]:
+            deviations.append({
+                "page": page["page"], "kind": "body_image_rotation",
+                "shape_id": item.get("shape_id"), "actual": check,
+            })
+        if not check["geometry_available"]:
+            deviations.append({
+                "page": page["page"], "kind": "body_image_geometry_missing",
+                "shape_id": item.get("shape_id"), "actual": check,
+            })
+        elif check["overlap"]:
+            deviations.append({
+                "page": page["page"], "kind": "body_image_overlap",
+                "shape_id": item.get("shape_id"), "actual": check, "fix": fix,
+            })
+    page["images"]["geometry_checks"] = checks
+    page["images"]["geometry_ok"] = all(
+        item["geometry_available"] and item["rotation_zero"] and not item["overlap"] for item in checks
+    )
+    body_check["geometry_ok"] = geometry_matches and page["images"]["geometry_ok"]
 
 
 def _verify_built_content(inspection, generated, deviations):
@@ -899,6 +1162,7 @@ def _verify_built_content(inspection, generated, deviations):
                     "actual": page["images"]["actual_count"],
                 }
             )
+        _verify_built_geometry(page, shapes, deviations)
 
 
 def build_deck(outline_path, out_path, template_path=None, report_path=None):
@@ -923,6 +1187,9 @@ def build_deck(outline_path, out_path, template_path=None, report_path=None):
         layout, layout_record = _select_build_layout(prs, _page_layout(page))
         slide = prs.slides.add_slide(layout)
         title, body, title_fallback, body_fallback = _add_build_text(slide, prs, page)
+        body_geometry_fix = _fix_build_body_geometry(
+            body, prs, bool(page["images"]), body_fallback
+        )
         if page["notes"]:
             frame = slide.notes_slide.notes_text_frame
             if frame is None:
@@ -959,6 +1226,7 @@ def build_deck(outline_path, out_path, template_path=None, report_path=None):
                     "expected": page["body"],
                     "shape_id": int(body.shape_id),
                     "fallback_textbox": body_fallback,
+                    "geometry_fix": body_geometry_fix,
                 },
                 "notes": {"expected": page["notes"]},
                 "images": {
@@ -992,6 +1260,10 @@ def build_deck(outline_path, out_path, template_path=None, report_path=None):
         "actual_slide_count": inspection.get("slide_count", 0),
         "reopened": True,
         "deviations": deviations,
+        "geometry_fixes": [
+            {"page": page["page"], **page["body"]["geometry_fix"]}
+            for page in generated if page["body"].get("geometry_fix")
+        ],
         "pages": generated,
     }
     if report_path:
@@ -1150,17 +1422,89 @@ def _zip_slide_report(archive):
     return slides
 
 
+def _pdf_page_count(path):
+    """依次尝试真实 PDF 后端；全部不可用时才做有限制的未压缩对象扫描。"""
+    attempts = []
+
+    def unavailable(name, reason):
+        attempts.append({"backend": name, "ok": False, "reason": reason})
+
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:
+        unavailable("pypdf", f"不可用：{exc}")
+    else:
+        try:
+            count = len(PdfReader(str(path)).pages)
+            return {"ok": True, "page_count": count, "method": "pypdf", "attempts": attempts}
+        except Exception as exc:
+            unavailable("pypdf", f"读取失败：{exc}")
+
+    try:
+        import fitz
+    except ImportError as exc:
+        unavailable("PyMuPDF", f"不可用：{exc}")
+    else:
+        try:
+            with fitz.open(str(path)) as document:
+                count = int(document.page_count)
+            return {"ok": True, "page_count": count, "method": "PyMuPDF", "attempts": attempts}
+        except Exception as exc:
+            unavailable("PyMuPDF", f"读取失败：{exc}")
+
+    executable = shutil.which("pdfinfo")
+    if executable:
+        try:
+            completed = subprocess.run(
+                [executable, str(path)], capture_output=True, text=True, timeout=60, check=False
+            )
+            match = re.search(r"^Pages:\s+(\d+)\s*$", completed.stdout, re.MULTILINE)
+            if completed.returncode == 0 and match:
+                return {
+                    "ok": True, "page_count": int(match.group(1)),
+                    "method": "pdfinfo", "attempts": attempts,
+                }
+            unavailable("pdfinfo", completed.stderr.strip() or "退出失败或未返回 Pages 字段")
+        except (OSError, subprocess.SubprocessError) as exc:
+            unavailable("pdfinfo", f"执行失败：{exc}")
+    else:
+        unavailable("pdfinfo", "可执行文件不可用")
+
+    limitation = "无可用 PDF 解析后端；仅扫描未压缩 /Type /Page 对象，压缩对象流可能漏计"
+    try:
+        data = Path(path).read_bytes()
+        if not data.startswith(b"%PDF-"):
+            raise ValueError("缺少 PDF 文件头")
+        count = len(re.findall(rb"/Type\s*/Page(?![A-Za-z])", data))
+        if count < 1:
+            raise ValueError("未找到未压缩的页对象")
+        return {
+            "ok": True, "page_count": count, "method": "stdlib-regex-uncompressed-page-objects",
+            "attempts": attempts, "limitation": limitation,
+        }
+    except Exception as exc:
+        unavailable("stdlib-regex", str(exc))
+        return {
+            "ok": False, "page_count": None, "method": "stdlib-regex-uncompressed-page-objects",
+            "attempts": attempts, "limitation": limitation, "error": str(exc),
+        }
+
+
 def _pdf_report(path):
     data = Path(path).read_bytes()
-    page_count = len(re.findall(rb"/Type\s*/Page(?![A-Za-z])", data))
+    count = _pdf_page_count(path)
     return {
         "path": str(Path(path).resolve()),
         "exists": True,
         "header_ok": data.startswith(b"%PDF-"),
         "eof_ok": b"%%EOF" in data[-2048:],
         "encrypted": bool(re.search(rb"/Encrypt\b", data)),
-        "page_count": page_count,
-        "page_count_method": "stdlib regex /Type /Page（不解析压缩对象流）",
+        "page_count": count.get("page_count"),
+        "page_count_ok": count.get("ok") is True,
+        "page_count_method": count.get("method"),
+        "page_count_attempts": count.get("attempts", []),
+        "page_count_limitation": count.get("limitation"),
+        "page_count_error": count.get("error"),
     }
 
 
@@ -1259,7 +1603,9 @@ def verify_artifacts(
                 issues.append("PDF 头或 EOF 无效")
             if pdf_report["encrypted"]:
                 issues.append("PDF 加密，无法可靠核对页数")
-            if count and pdf_report["page_count"] != count:
+            if not pdf_report.get("page_count_ok"):
+                issues.append(f"PDF 无法取得页数：{pdf_report.get('page_count_error') or '解析后端失败'}")
+            elif count and pdf_report["page_count"] != count:
                 issues.append(f"PDF 页数 {pdf_report['page_count']} 与 PPTX 页数 {count} 不符")
     elif require_pdf:
         issues.append("契约要求 PDF，但未提供 PDF 路径")
@@ -1290,6 +1636,7 @@ def verify_artifacts(
         and pdf_report.get("header_ok")
         and pdf_report.get("eof_ok")
         and not pdf_report.get("encrypted")
+        and pdf_report.get("page_count_ok") is True
         and count
         and pdf_report.get("page_count") == count
     )
@@ -1627,6 +1974,7 @@ def main(argv=None):
     p.add_argument("--deck", required=True)
     p.add_argument("--operations", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--report")
     p = sub.add_parser("build")
     p.add_argument("--outline", required=True)
     p.add_argument("--out", required=True)
@@ -1673,6 +2021,9 @@ def main(argv=None):
                 value = getattr(args, attr, None)
                 if value and Path(value).name.lower() == "result.json":
                     raise ValueError("普通命令不得写 result.json；只有 finalize 可以收束最终结果")
+        if args.cmd == "apply" and args.report:
+            if Path(args.report).resolve() == Path(args.out).resolve():
+                raise ValueError("apply 的 --report 与 --out 必须是不同文件")
         if args.cmd == "validate":
             result = validate_outline(_load_json(args.json), args.max_points, args.max_pages)
         elif args.cmd == "evidence":
@@ -1696,6 +2047,8 @@ def main(argv=None):
                 _write_json(args.out, result)
         elif args.cmd == "apply":
             result = apply_operations(args.deck, args.operations, args.out)
+            if args.report:
+                _write_json(args.report, result)
         elif args.cmd == "build":
             result = build_deck(args.outline, args.out, args.template, args.report)
         elif args.cmd == "snapshot":
@@ -1729,6 +2082,8 @@ def main(argv=None):
         else:  # argparse 已限制子命令，防御未知分支。
             raise ValueError(f"未知命令：{args.cmd}")
         emit(result)
+        if args.cmd in ("build", "apply", "verify-artifacts") and isinstance(result, dict) and result.get("ok") is False:
+            return 1
         return 0
     except Exception as exc:
         # 错误只写 stderr；绝不把失败诊断伪装成成功的 result.json。

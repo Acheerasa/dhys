@@ -9,6 +9,7 @@
 - 保留主题字体与主题色，不覆盖母版配色页脚。
 - 占位符缺失时选最接近的已映射版式，可在该页版心内补充文本/图片 shape，并在 `deviations`/`change_log` 记录；不得静默丢失内容。
 - 每个 slide 记录 layout/master 来源，继承关系可查。
+- 表格必须保留 rows/columns/cells 并重建为真实 table shape；源框按源 slide 归一化映射到目标区域，重开后逐格核对文本、行列数和目标几何。不能把表格压平进正文后声称无遗漏。
 
 ## 2. 版式约束（版心/溢出/阶梯）
 
@@ -34,9 +35,10 @@
 ## 5. 批量一致性与校验
 
 - 页脚/页码/标题位置/留白/字号层级按 `(layout, role)` 分组统一；同组首页是基线，不要求封面、章节和内容页共用同一基线，也不只修封面前三页。
-- 逐页校验继承关系、字体、图号、占位符。
+- 逐页校验继承关系、字体、图号、占位符；shape 边界只检查 slide 自身顶层 shape，不混入 master/layout 装饰。边界容差 12700 EMU，负尺寸或超容差越界必须记 issue。
+- 图片可读时比较声明宽高比与 crop 后原生宽高比（相对容差 1%）；适配报告的 contain/fill 记录用于标识有意 crop，疑似拉伸不能被自报字段覆盖。
 - 导出比对 PDF/PNG 与 pptx 一致性，记录字体替换/图片丢失/备注错位。
-- `finalize` 正常路径先写结果并完整重读比较，一致后才写入 `finalization.reread_verified=true`，再写最终版本并再次完整重读比较。
+- `finalize` 始终要求真实 PPTX，并直接调用 `verify-artifacts` 复验 draft 声明的 PPTX/PDF/PNG、覆盖内联 verification；正常路径先写结果并完整重读比较，一致后才写入 `finalization.reread_verified=true`，再写最终版本并再次完整重读比较。
 
 ## 6. 常见失败（必须避免）
 
@@ -50,3 +52,5 @@
 8. 中英字体混排基线不统一。
 9. 多图并排不等宽，间距不统一。
 10. 无继承记录与偏差记录，无法复跑核对。
+11. 表格只留压平文本、shape 严重越界或图片拉伸未记 issue。
+12. 用 fake PPTX 字节或 draft 自报 verification 绕过 finalize 独立复验。

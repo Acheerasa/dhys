@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Minimal, resumable CSV/JSON analysis pipeline with explicit finalization.
+"""Resumable CSV/TSV/JSON/SQLite analysis with explicit finalization.
 
 The five-stage runner implements import/alignment, non-destructive cleaning,
 descriptive statistics/complete-case correlations, one real PNG+PDF figure, and
-a Markdown report.  It deliberately performs no automatic hypothesis tests.
-Only the ``finalize`` subcommand writes result.json.
+a Markdown report.  Independent-group inference runs only when --outcome and
+--group are explicitly paired.  Only ``finalize`` writes result.json.
 """
 
 from __future__ import annotations
@@ -25,6 +25,8 @@ import statistics
 import struct
 import sys
 import time
+
+import stats_core
 
 
 MISSING = {"", "-", ".", "na", "n/a", "nan", "null", "none", "nil", "missing",
@@ -158,27 +160,43 @@ def _read_json_data(path):
 
 
 def read_db(path, table=None, query=None):
-    """Standalone read-data helper only; the five-stage runner rejects databases."""
+    """Read one SQLite table or one read-only SELECT/WITH statement."""
+    if table is not None and query is not None:
+        raise PipelineError("--table and --query are mutually exclusive")
+    if query is not None:
+        if not re.match(r"^\s*(SELECT|WITH)\b", query, re.I):
+            raise PipelineError("query must be a read-only SELECT/WITH statement")
+        statement = query.strip()
+        if ";" in statement.rstrip(";"):
+            raise PipelineError("query must contain exactly one SQL statement")
     uri = "file:" + Path(path).resolve().as_posix() + "?mode=ro"
     connection = sqlite3.connect(uri, uri=True)
     try:
-        if query:
-            if not re.match(r"^\s*(SELECT|WITH)\b", query, re.I):
-                raise PipelineError("query must be SELECT/WITH")
-            cursor = connection.execute(query)
+        connection.execute("PRAGMA query_only=ON")
+        if query is not None:
+            try:
+                cursor = connection.execute(query)
+            except sqlite3.Error as exc:
+                raise PipelineError("read-only SQLite query failed: " + str(exc)) from exc
         else:
-            tables = [r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-            if not table:
+            tables = [row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+            if table is None:
                 if len(tables) != 1:
-                    raise PipelineError("SQLite requires --table unless exactly one table exists")
+                    raise PipelineError("SQLite requires --table unless exactly one user table exists")
                 table = tables[0]
             if table not in tables:
-                raise PipelineError(f"unknown SQLite table: {table}")
+                raise PipelineError(f"unknown SQLite user table: {table}")
             cursor = connection.execute('SELECT * FROM "' + table.replace('"', '""') + '"')
+        if cursor.description is None:
+            raise PipelineError("SQLite query did not return rows")
         fields = [item[0] for item in cursor.description]
+        if not fields or any(not field for field in fields) or len(fields) != len(set(fields)):
+            raise PipelineError("SQLite result requires unique, non-empty column names")
         rows = cursor.fetchall()
         return {"columns": {field: [row[i] for row in rows] for i, field in enumerate(fields)},
-                "meta": {"source": str(Path(path).resolve()), "table": table, "n_rows": len(rows)}}
+                "meta": {"source": str(Path(path).resolve()), "table": table,
+                         "query": query, "n_rows": len(rows)}}
     finally:
         connection.close()
 
@@ -325,7 +343,7 @@ def _pearson(xs, ys):
     return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / math.sqrt(xx * yy), None
 
 
-def compute_stats(data, fields):
+def compute_stats(data, fields, outcome=None, group=None, posthoc="holm"):
     numeric_names = [entry["raw"] for entry in fields["field_map"] if entry["inferred_type"] == "numeric"]
     descriptive = {}
     numeric_values = {}
@@ -349,8 +367,16 @@ def compute_stats(data, fields):
             value, reason = _pearson(xs, ys)
             correlations.append({"x": left, "y": right, "method": "Pearson", "complete_case_n": len(pairs),
                                  "r": value, "unavailable_reason": reason, "p_value": None})
+    inference = None
+    if outcome is not None or group is not None:
+        if outcome is None or group is None:
+            raise PipelineError("--outcome and --group must be supplied together")
+        inference = stats_core.independent_analysis(data, outcome, group, posthoc=posthoc)
     return {"descriptive": descriptive, "correlations": correlations,
-            "inferential_tests": [], "test_policy": "No automatic hypothesis tests, p-values, effect sizes, or causal claims; request and implement a justified method separately.",
+            "inference": inference, "inferential_tests": [inference] if inference is not None else [],
+            "test_policy": ("Explicit independent-group analysis; paired/repeated-measures designs are not supported."
+                            if inference is not None else
+                            "No automatic hypothesis tests, p-values, effect sizes, or causal claims; inference requires explicit --outcome and --group."),
             "correlation_policy": "Pearson r uses pairwise complete cases and no significance test; n is reported for every pair."}
 
 
@@ -388,7 +414,7 @@ def _inspect_pdf(path):
             "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def make_figure(data, fields, png_path, pdf_path):
+def make_figure(data, fields, png_path, pdf_path, outcome=None, group=None):
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -401,7 +427,31 @@ def make_figure(data, fields, png_path, pdf_path):
     fig.patch.set_facecolor("white")
     matplotlib.rcParams.update({"font.size": 8, "pdf.fonttype": 42, "savefig.dpi": 300})
     spec, caption, n_plotted = {}, "", 0
-    if len(numeric) >= 2:
+    if outcome is not None and group is not None:
+        if outcome not in data["columns"] or group not in data["columns"]:
+            raise PipelineError("requested outcome/group column is missing for the figure")
+        categories, series = [], []
+        pairs = [(g, to_float(v)) for g, v in zip(data["columns"][group], data["columns"][outcome])
+                 if not is_missing(g) and to_float(v) is not None]
+        categories = list(dict.fromkeys(g for g, _ in pairs))
+        if len(categories) > 12:
+            raise PipelineError("requested group boxplot supports at most 12 observed categories")
+        for category in categories:
+            series.append([value for observed, value in pairs if observed == category])
+        if not any(series):
+            raise PipelineError("requested outcome/group figure has no joint complete cases")
+        box = ax.boxplot(series, tick_labels=[str(value) for value in categories], patch_artist=True, showfliers=True)
+        for patch in box["boxes"]:
+            patch.set_facecolor("#0072B2"); patch.set_alpha(0.65)
+        for median in box["medians"]:
+            median.set_color("black")
+        ax.set_xlabel(group); ax.set_ylabel(outcome); ax.tick_params(axis="x", rotation=35)
+        ax.set_title("Observed outcome by independent group")
+        spec = {"type": "boxplot", "x": group, "y": outcome,
+                "complete_case_n": len(pairs), "category_n": dict(zip(map(str, categories), map(len, series)))}
+        caption = f"Figure 1. Boxplots of {outcome} by {group}; joint complete cases n={len(pairs)}. Boxes show observed quartiles; no significance annotations are drawn."
+        n_plotted = len(pairs)
+    elif len(numeric) >= 2:
         x, y = numeric[:2]
         pairs = [(to_float(a), to_float(b)) for a, b in zip(data["columns"][x], data["columns"][y])]
         pairs = [(a, b) for a, b in pairs if a is not None and b is not None]
@@ -480,27 +530,41 @@ def _load_json(path):
 
 def _same_inputs(expected, recorded):
     def simplified(items):
-        return [{"path": item.get("path"), "sha256": item.get("sha256")} for item in items]
+        return [{"path": item.get("path"), "sha256": item.get("sha256"),
+                 "options": item.get("options")} for item in items]
     return simplified(expected) == simplified(recorded or [])
 
 
 def execute_pipeline(args, resume=False):
     case_path = Path(args.case); data_path = Path(args.data)
     work = Path(args.work); output = Path(args.output)
-    if data_path.suffix.lower() not in {".csv", ".tsv", ".json"}:
-        raise PipelineError("run/resume supports only CSV/TSV/JSON; standalone read-data supports simple SQLite, but the runner does not")
+    suffix = data_path.suffix.lower()
+    if suffix not in {".csv", ".tsv", ".json", ".db", ".sqlite", ".sqlite3"}:
+        raise PipelineError("run/resume supports CSV/TSV/JSON and .db/.sqlite/.sqlite3")
+    outcome, group = getattr(args, "outcome", None), getattr(args, "group", None)
+    posthoc = getattr(args, "posthoc", "holm")
+    design = getattr(args, "design", "independent")
+    if (outcome is None) != (group is None):
+        raise PipelineError("--outcome and --group must be supplied together")
+    if design != "independent" or getattr(args, "paired", False) or getattr(args, "pair_id", None):
+        raise PipelineError("paired/repeated-measures designs are explicitly unsupported; this runner accepts independent groups only")
+    if outcome is None and posthoc != "holm":
+        raise PipelineError("--posthoc requires explicit --outcome and --group")
     case = _load_json(case_path)
     if not isinstance(case, dict) or not case.get("case_id"):
         raise PipelineError("case must be an object with non-empty case_id")
     if not data_path.is_file():
         raise PipelineError(f"data file not found: {data_path}")
+    table, query = getattr(args, "table", None), getattr(args, "query", None)
+    if suffix not in {".db", ".sqlite", ".sqlite3"} and (table is not None or query is not None):
+        raise PipelineError("--table/--query are valid only for SQLite input")
     work.mkdir(parents=True, exist_ok=True); output.mkdir(parents=True, exist_ok=True)
     checkpoints_dir = work / "checkpoints"; checkpoints_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = checkpoints_dir / "manifest.json"
     manifest = _load_json(manifest_path) if resume and manifest_path.is_file() else {"stages": []}
     manifest.update({"case_id": case["case_id"], "pipeline": STAGES, "pipeline_status": "running",
-                     "capability": "CSV/TSV/JSON descriptive statistics and one automatic figure; no automatic inference"})
-    source_path = Path(__file__).resolve()
+                     "capability": "CSV/TSV/JSON/SQLite descriptive statistics; optional explicit independent-group inference; one real figure"})
+    source_path = Path(__file__).resolve(); stats_source_path = Path(stats_core.__file__).resolve()
     records = {}
 
     def load_record(stage):
@@ -508,19 +572,28 @@ def execute_pipeline(args, resume=False):
         return _load_json(path) if path.is_file() else None
 
     def stage(stage_name, input_specs, producer):
-        expected = [_artifact(path, rows) for path, rows in input_specs]
+        expected = []
+        for input_spec in input_specs:
+            path, rows = input_spec[:2]
+            item = _artifact(path, rows)
+            if len(input_spec) == 3:
+                item["options"] = input_spec[2]
+            expected.append(item)
         previous = load_record(stage_name) if resume else None
-        if previous and previous.get("status") == "complete" and _same_inputs(expected, previous.get("inputs", [])):
-            try:
-                for item in previous.get("outputs", []):
-                    current = _artifact(item["path"], item.get("n_rows"))
-                    if current["sha256"] != item["sha256"]:
-                        raise PipelineError("output hash changed")
-                records[stage_name] = previous
-                print(f"resume: skip {stage_name}; all input/output SHA256 values match")
-                return previous
-            except Exception:
-                print(f"resume: rerun {stage_name}; output missing or hash mismatch")
+        if previous and previous.get("status") == "complete":
+            if not _same_inputs(expected, previous.get("inputs", [])):
+                print(f"resume: rerun {stage_name}; input hash or table/query/analysis options changed")
+            else:
+                try:
+                    for item in previous.get("outputs", []):
+                        current = _artifact(item["path"], item.get("n_rows"))
+                        if current["sha256"] != item["sha256"]:
+                            raise PipelineError("output hash changed")
+                    records[stage_name] = previous
+                    print(f"resume: skip {stage_name}; all input/output SHA256 values match")
+                    return previous
+                except Exception:
+                    print(f"resume: rerun {stage_name}; output missing or hash mismatch")
         try:
             outputs = producer()
             row_counts = [item["n_rows"] for item in outputs if isinstance(item.get("n_rows"), int)]
@@ -547,17 +620,26 @@ def execute_pipeline(args, resume=False):
 
     def import_stage():
         raw_snapshot.parent.mkdir(parents=True, exist_ok=True)
+        # All input types, especially SQLite, are snapshotted before any read.
         shutil.copyfile(data_path, raw_snapshot)
-        data = read_csv(raw_snapshot) if raw_snapshot.suffix.lower() in {".csv", ".tsv"} else _read_json_data(raw_snapshot)
+        if raw_snapshot.suffix.lower() in {".csv", ".tsv"}:
+            data = read_csv(raw_snapshot)
+        elif raw_snapshot.suffix.lower() == ".json":
+            data = _read_json_data(raw_snapshot)
+        else:
+            data = read_db(raw_snapshot, table=table, query=query)
         if not data["meta"]["n_rows"]:
             raise PipelineError("input contains no rows")
         fields = field_align(data)
         data["meta"]["source"] = str(data_path.resolve())
+        data["meta"]["snapshot"] = str(raw_snapshot.resolve())
         _json_dump(aligned_path, data); _json_dump(field_map_path, fields)
         rows = data["meta"]["n_rows"]
         return [_artifact(raw_snapshot, rows), _artifact(aligned_path, rows), _artifact(field_map_path, rows)]
 
-    stage("import", [(case_path, None), (data_path, None), (source_path, None)], import_stage)
+    input_options = {"format": suffix, "table": table, "query": query}
+    stage("import", [(case_path, None), (data_path, None, input_options),
+                     (source_path, None), (stats_source_path, None)], import_stage)
     clean_path = work / "clean.json"; cleaning_path = work / "cleaning.json"
 
     def clean_stage():
@@ -573,50 +655,71 @@ def execute_pipeline(args, resume=False):
         _json_dump(clean_path, data); _json_dump(cleaning_path, cleaning)
         return [_artifact(clean_path, n_rows), _artifact(cleaning_path, n_rows)]
 
-    stage("clean", [(raw_snapshot, None), (aligned_path, None), (field_map_path, None), (source_path, None)], clean_stage)
+    stage("clean", [(raw_snapshot, None), (aligned_path, None), (field_map_path, None),
+                    (source_path, None), (stats_source_path, None)], clean_stage)
     stats_path = work / "stats.json"
+    analysis_options = {"design": "independent", "outcome": outcome, "group": group,
+                        "posthoc": posthoc if outcome is not None else None}
 
     def stats_stage():
-        stats = compute_stats(_load_json(clean_path), _load_json(field_map_path))
+        clean_data = _load_json(clean_path)
+        stats = compute_stats(clean_data, _load_json(field_map_path), outcome, group, posthoc)
         _json_dump(stats_path, stats)
-        return [_artifact(stats_path, _load_json(clean_path)["meta"]["n_rows"])]
+        return [_artifact(stats_path, clean_data["meta"]["n_rows"])]
 
-    stage("stats", [(clean_path, None), (field_map_path, None), (source_path, None)], stats_stage)
+    stage("stats", [(clean_path, None), (field_map_path, None),
+                    (source_path, None, analysis_options), (stats_source_path, None)], stats_stage)
     png_path = output / "analysis_figure.png"; pdf_path = output / "analysis_figure.pdf"
-    plot_code = output / "analysis_figure.py"; figure_spec_path = work / "figure_spec.json"
+    plot_code = output / "analysis_figure.py"; plot_stats_code = output / "stats_core.py"
+    figure_spec_path = work / "figure_spec.json"
     caption_path = output / "analysis_figure_caption.md"; invocation_path = work / "figure_invocation.json"
 
     def visualize_stage():
         data = _load_json(clean_path); fields = _load_json(field_map_path)
-        figures, spec, caption, n_plotted = make_figure(data, fields, png_path, pdf_path)
-        shutil.copyfile(source_path, plot_code)
+        figures, spec, caption, n_plotted = make_figure(data, fields, png_path, pdf_path, outcome, group)
+        shutil.copyfile(source_path, plot_code); shutil.copyfile(stats_source_path, plot_stats_code)
         spec.update({"caption": caption, "n_plotted": n_plotted, "figures": figures})
         _json_dump(figure_spec_path, spec)
         caption_path.write_text(caption + "\n", encoding="utf-8")
+        command = [sys.executable, str(plot_code.resolve()), "run", "--case", str(case_path.resolve()),
+                   "--data", str(data_path.resolve()), "--work", str(work.resolve()), "--output", str(output.resolve())]
+        for flag, value in (("--table", table), ("--query", query), ("--outcome", outcome), ("--group", group)):
+            if value is not None:
+                command += [flag, str(value)]
+        if outcome is not None:
+            command += ["--posthoc", posthoc, "--design", "independent"]
         _json_dump(invocation_path, {"python": sys.executable, "script": str(plot_code.resolve()),
-                                     "command": [sys.executable, str(plot_code.resolve()), "run", "--case", str(case_path.resolve()),
-                                                 "--data", str(data_path.resolve()), "--work", str(work.resolve()), "--output", str(output.resolve())]})
-        return [_artifact(png_path), _artifact(pdf_path), _artifact(plot_code),
+                                     "stats_core": str(plot_stats_code.resolve()), "command": command})
+        return [_artifact(png_path), _artifact(pdf_path), _artifact(plot_code), _artifact(plot_stats_code),
                 _artifact(figure_spec_path, n_plotted), _artifact(caption_path), _artifact(invocation_path)]
 
-    stage("visualize", [(clean_path, None), (stats_path, None), (source_path, None)], visualize_stage)
+    stage("visualize", [(clean_path, None), (stats_path, None),
+                        (source_path, None, analysis_options), (stats_source_path, None)], visualize_stage)
     report_path = output / "report.md"
 
     def report_stage():
         data = _load_json(clean_path); fields = _load_json(field_map_path); stats = _load_json(stats_path)
         cleaning = _load_json(cleaning_path); spec = _load_json(figure_spec_path)
+        def fmt(value):
+            if value is None:
+                return "n/a"
+            if isinstance(value, list):
+                return "[" + ", ".join(fmt(item) for item in value) + "]"
+            return f"{value:.6g}" if isinstance(value, (int, float)) else str(value)
         lines = ["# Analysis report", "", f"Case: `{case['case_id']}`", "",
                  "## Scope and data", "", f"Source: `{data['meta']['source']}`  ",
                  f"Rows: {data['meta']['n_rows']}; columns: {len(data['columns'])}.  ",
                  "Units and semantics not present in the input remain unknown; none were guessed.", "",
                  "## Field alignment", "", "| Field | Inferred type | Missing | Unique | Unit |", "|---|---|---:|---:|---|"]
+        if data["meta"].get("table") is not None:
+            lines[6:6] = [f"SQLite table: `{data['meta']['table']}`; the original DB was snapshotted before read-only access.", ""]
+        elif data["meta"].get("query") is not None:
+            lines[6:6] = [f"SQLite read-only query: `{data['meta']['query']}`; the original DB was snapshotted before access.", ""]
         for entry in fields["field_map"]:
             lines.append(f"| {entry['raw']} | {entry['inferred_type']} | {entry['missing']} | {entry['unique']} | {entry['unit']} |")
         lines += ["", "## Cleaning", "", f"Rows before/after: {cleaning['rows_before']}/{cleaning['rows_after']}. No imputation, outlier removal, or duplicate removal was performed.", "",
                   "## Descriptive statistics", "", "| Variable | n | Mean | Sample SD | Median | Min | Max |", "|---|---:|---:|---:|---:|---:|---:|"]
         for name, values in stats["descriptive"].items():
-            def fmt(value):
-                return "n/a" if value is None else f"{value:.6g}"
             lines.append(f"| {name} | {values['n']} | {fmt(values['mean'])} | {fmt(values['sd_sample'])} | {fmt(values['median'])} | {fmt(values['min'])} | {fmt(values['max'])} |")
         lines += ["", "## Correlations (pairwise complete cases)", "", "| x | y | n | Pearson r |", "|---|---|---:|---:|"]
         if stats["correlations"]:
@@ -624,25 +727,78 @@ def execute_pipeline(args, resume=False):
                 lines.append(f"| {item['x']} | {item['y']} | {item['complete_case_n']} | {'n/a' if item['r'] is None else format(item['r'], '.6g')} |")
         else:
             lines.append("| n/a | n/a | 0 | n/a |")
-        lines += ["", "No automatic hypothesis test, p-value, effect size, or causal conclusion is produced.", "",
-                  "## Figure", "", "![Analysis figure](analysis_figure.png)", "", spec["caption"], "",
-                  "Files: [PDF](analysis_figure.pdf), [plot code](analysis_figure.py).", "",
-                  "## Limitations", "", "This minimal runner supports CSV/TSV/JSON, descriptive statistics, pairwise-complete Pearson correlations, and one type-driven figure. It does not implement database joins, domain-specific cleaning, or automatic inferential statistics.", ""]
+        inference = stats.get("inference")
+        if inference is None:
+            lines += ["", "No automatic hypothesis test, p-value, effect size, or causal conclusion is produced. Explicit --outcome/--group was not requested."]
+        else:
+            lines += ["", "## Independent-group inference (explicit request)", "",
+                      f"Outcome: `{inference['outcome']}`; grouping column: `{inference['group']}`. Design: independent groups only; no pairing or repeated-measures analysis is claimed.", "",
+                      f"Joint complete-case policy: {inference['n_complete']} retained and {inference['n_excluded']} excluded from {inference['n_input']} rows. Exclusion is based only on missing/unparseable outcome or missing group in the same original row.", "",
+                      "| Group | n | Mean | Sample SD | Mean 95% CI |", "|---|---:|---:|---:|---:|"]
+            for description in inference["group_descriptives"]:
+                lines.append(f"| {description['name']} | {description['n']} | {fmt(description['mean'])} | {fmt(description['sd_sample'])} | {fmt(description['mean_ci'])} |")
+            lines += ["", "### Assumptions and method selection", ""]
+            for name, assumption in zip(inference["group_names"], inference["assumption_normality"]):
+                lines.append(f"- `{name}`: {assumption['method']}, W={fmt(assumption.get('W'))}, p={fmt(assumption.get('p'))}, status={assumption['status']}. {assumption.get('reason') or assumption.get('conclusion')}")
+            variance_check = inference["assumption_variance_homogeneity"]
+            lines.append(f"- Variance: {variance_check['method']}, statistic={fmt(variance_check.get('statistic'))}, p={fmt(variance_check.get('p'))}, status={variance_check['status']}. {variance_check.get('reason') or variance_check.get('conclusion')}")
+            effect = inference.get("effect_size") or {}
+            lines += ["", "### Test, effect size, and uncertainty", "",
+                      f"Selected test: **{inference['test']}**; status={inference.get('status', 'success')}; statistic={fmt(inference.get('statistic'))}; df={fmt(inference.get('df'))}; p={fmt(inference.get('p'))}.",
+                      f"Effect size: {fmt(effect.get('type'))}={fmt(effect.get('value'))}; CI={fmt(effect.get('ci'))}."]
+            if effect.get("reason"):
+                lines.append("Effect size unavailable: " + str(effect["reason"]))
+            if effect.get("ci_note"):
+                lines.append("Effect-size CI: " + str(effect["ci_note"]))
+            if inference.get("reason"):
+                lines.append(f"Unavailable reason: {inference['reason']}. An unavailable assumption or test is not reported as a passed assumption or a null result.")
+            if inference.get("method_note"):
+                lines.append(inference["method_note"])
+            lines += ["", "A non-significant p-value is not evidence of equivalence. These observational comparisons do not establish causation; confidence intervals and p-values quantify only the stated method's uncertainty.", "",
+                      "### Excluded rows (zero-based input row_index)", ""]
+            if inference["excluded_rows"]:
+                for item in inference["excluded_rows"]:
+                    lines.append(f"- row_index={item['row_index']}: group={item['group']!r}, outcome={item['outcome']!r}; {item['reason']}")
+            else:
+                lines.append("None.")
+            posthoc = inference.get("posthoc")
+            if posthoc:
+                lines += ["", "### Multiple comparisons", "", f"Method: {posthoc['method']}; status={posthoc['status']}.", ""]
+                if posthoc.get("reason"):
+                    lines.append(posthoc["reason"])
+                if posthoc.get("results"):
+                    lines += ["| Group 1 | Group 2 | Mean difference | Raw p | Adjusted p | CI |", "|---|---|---:|---:|---:|---:|"]
+                    for item in posthoc["results"]:
+                        lines.append(f"| {item['group1']} | {item['group2']} | {fmt(item.get('mean_difference'))} | {fmt(item.get('p'))} | {fmt(item.get('adjusted_p'))} | {fmt(item.get('ci'))} |")
+        lines += ["", "## Figure", "", "![Analysis figure](analysis_figure.png)", "", spec["caption"], "",
+                  "Files: [PDF](analysis_figure.pdf), [plot code](analysis_figure.py), [statistics core](stats_core.py).", "",
+                  "## Limitations", "", "The runner supports CSV/TSV/JSON and one SQLite table or one read-only SELECT/WITH extraction, descriptive statistics, pairwise-complete Pearson correlations, explicit independent-group comparisons, and one figure. It does not implement automatic multi-table joins, domain-specific cleaning, paired/repeated-measures tests, or causal inference.", ""]
         report_path.write_text("\n".join(lines), encoding="utf-8")
         if "{{" in report_path.read_text(encoding="utf-8"):
             raise PipelineError("generated report contains residual placeholders")
         return [_artifact(report_path, data["meta"]["n_rows"])]
 
     stage("report", [(stats_path, None), (figure_spec_path, None), (png_path, None), (pdf_path, None),
-                     (cleaning_path, None), (field_map_path, None), (source_path, None)], report_stage)
+                     (cleaning_path, None), (field_map_path, None),
+                     (source_path, None, analysis_options), (stats_source_path, None)], report_stage)
     manifest["pipeline_status"] = "success"
     _json_dump(manifest_path, manifest)
     checkpoint_summaries = [{"stage": name, "status": records[name]["status"],
                              "checkpoint": str((checkpoints_dir / f"{name}.json").resolve())} for name in STAGES]
     spec = _load_json(figure_spec_path); stats = _load_json(stats_path); data = _load_json(clean_path)
+    uncertainty = ["Units require a data dictionary."]
+    if stats.get("inference") is None:
+        uncertainty.append("No inferential analysis was requested or automatically performed.")
+    else:
+        uncertainty.append("Only the explicit independent-group comparison was performed; paired/repeated-measures and causal claims are unsupported.")
+        if stats["inference"].get("status") == "unavailable":
+            uncertainty.append(stats["inference"].get("reason", "The selected inferential test was unavailable."))
     draft = {
         "case_id": case["case_id"], "status": "success", "pipeline": STAGES,
-        "data_summary": {"source": str(data_path.resolve()), "n_rows": data["meta"]["n_rows"], "n_cols": len(data["columns"])},
+        "analysis_request": analysis_options,
+        "data_summary": {"source": str(data_path.resolve()), "table": data["meta"].get("table"),
+                         "query": data["meta"].get("query"), "snapshot": data["meta"].get("snapshot"),
+                         "n_rows": data["meta"]["n_rows"], "n_cols": len(data["columns"])},
         "field_map": _load_json(field_map_path)["field_map"], "cleaning": _load_json(cleaning_path),
         "statistics": stats, "figures": spec["figures"],
         "report": {"path": str(report_path.resolve()), "numbers_from": str(stats_path.resolve())},
@@ -652,7 +808,7 @@ def execute_pipeline(args, resume=False):
         "evidence": [{"claim": "five-stage resumable execution", "source": str(manifest_path.resolve())},
                      {"claim": "actual plotting code", "source": str(plot_code.resolve())},
                      {"claim": "descriptive statistics and correlations", "source": str(stats_path.resolve())}],
-        "uncertainty": ["Units require a data dictionary.", "No inferential analysis was requested or automatically performed."],
+        "uncertainty": uncertainty,
         "unreported": [], "conflicts": [], "change_log": [],
     }
     draft_path = work / "result_draft.json"; _json_dump(draft_path, draft)
@@ -866,6 +1022,39 @@ def finalize(case_path, draft_path, output_path):
         completed = {item.get("stage") for item in checkpoints if isinstance(item, dict) and item.get("status") == "complete"}
         if completed != set(STAGES):
             errors.append(f"successful result requires all five completed stages; got {sorted(completed)}")
+        request = result.get("analysis_request") or {}
+        requested_outcome, requested_group = request.get("outcome"), request.get("group")
+        if (requested_outcome is None) != (requested_group is None):
+            errors.append("analysis_request outcome/group must be paired")
+        elif requested_outcome is not None:
+            inference = result.get("statistics", {}).get("inference")
+            if not isinstance(inference, dict):
+                errors.append("explicit outcome/group request requires statistics.inference")
+            else:
+                if inference.get("outcome") != requested_outcome or inference.get("group") != requested_group:
+                    errors.append("statistics.inference does not match analysis_request outcome/group")
+                required_keys = {"design", "test", "status", "statistic", "df", "p", "effect_size",
+                                 "assumption_normality", "assumption_variance_homogeneity",
+                                 "group_descriptives", "n_input", "n_complete", "n_excluded", "excluded_rows"}
+                missing = sorted(required_keys - set(inference))
+                if missing:
+                    errors.append("explicit inference is incomplete; missing: " + ", ".join(missing))
+                if inference.get("design") != "independent":
+                    errors.append("only independent-group inference may be finalized by this runner")
+                if inference.get("status") == "unavailable" and not str(inference.get("reason", "")).strip():
+                    errors.append("unavailable inference requires an explicit reason")
+                if inference.get("status") == "success" and inference.get("p") is None:
+                    errors.append("successful inference requires a p-value")
+                descriptions = inference.get("group_descriptives", [])
+                if not isinstance(descriptions, list) or len(descriptions) < 2:
+                    errors.append("explicit inference requires at least two group descriptions")
+                else:
+                    for description in descriptions:
+                        if not all(key in description for key in ("name", "n", "mean", "sd_sample", "mean_ci")):
+                            errors.append("group description lacks n/mean/SD/mean CI")
+                            break
+                if inference.get("n_input") != inference.get("n_complete", 0) + inference.get("n_excluded", 0):
+                    errors.append("inference joint complete-case counts do not reconcile")
     if errors:
         result["status"] = "partial"
         previous = str(result.get("status_reason", "")).strip()
@@ -890,9 +1079,17 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="multistep-data-analysis orchestration helper")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("run", "resume"):
-        runner = sub.add_parser(name, help=f"{name} the minimal five-stage CSV/JSON pipeline; does not write result.json")
+        runner = sub.add_parser(name, help=f"{name} the five-stage CSV/TSV/JSON/SQLite pipeline; does not write result.json")
         runner.add_argument("--case", required=True); runner.add_argument("--data", required=True)
         runner.add_argument("--work", required=True); runner.add_argument("--output", required=True)
+        runner.add_argument("--table", help="SQLite user table; automatic only when exactly one exists")
+        runner.add_argument("--query", help="one read-only SELECT/WITH statement")
+        runner.add_argument("--outcome", help="numeric outcome; requires --group")
+        runner.add_argument("--group", help="independent grouping column; requires --outcome")
+        runner.add_argument("--posthoc", choices=["none", "holm", "bonferroni", "tukey"], default="holm")
+        runner.add_argument("--design", choices=["independent", "paired", "repeated-measures"], default="independent")
+        runner.add_argument("--paired", action="store_true", help="unsupported; retained to reject explicitly")
+        runner.add_argument("--pair-id", help="unsupported; retained to reject explicitly")
     read = sub.add_parser("read-data"); read.add_argument("file"); read.add_argument("--table"); read.add_argument("--query"); read.add_argument("-o", "--out", default="-")
     align = sub.add_parser("field-align"); align.add_argument("json"); align.add_argument("-o", "--out", default="-")
     prof = sub.add_parser("profile"); prof.add_argument("json"); prof.add_argument("-o", "--out", default="-")

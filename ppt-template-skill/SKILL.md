@@ -10,7 +10,7 @@ description: >-
 
 # 学术 PPT 模板与格式适配（academic-ppt-template-fit）
 
-把源论文、起始 deck 或输入大纲**真正套进指定模板**，而不是把段落粘进默认模板。判断是否做对，看三件事：指定模板是否真实保留（master、layout、theme 与每页继承关系可重开检查）；标题、正文、图片、备注是否与源内容一致；PDF/PNG 是否由真实渲染产生并完成数量核对。推理、计划或自报字段不能替代二进制产物。
+把源论文、起始 deck 或输入大纲**真正套进指定模板**，而不是把段落粘进默认模板。判断是否做对，看三件事：指定模板是否真实保留（master、layout、theme 与每页继承关系可重开检查）；标题、正文、真实表格、图片、备注是否与源内容一致；PDF/PNG 是否由真实渲染产生并完成数量核对。推理、计划或自报字段不能替代二进制产物。
 
 ## 运行时工具与依赖边界
 
@@ -36,7 +36,7 @@ python /skills/weekly-skill/scripts/template.py consistency /app/work/pages.json
 python /skills/weekly-skill/scripts/template.py inspect /input/template.pptx \
   --deck /app/output/deck.pptx --output /app/work/inspect.json
 
-# 无 outline 时，从 source 每页读取标题、其余文本、图片与备注。
+# 无 outline 时，从 source 每页读取标题、正文、表格结构/逐格文本、图片与备注。
 python /skills/weekly-skill/scripts/template.py adapt \
   --source /input/source.pptx \
   --template /input/template.pptx \
@@ -50,9 +50,10 @@ python /skills/weekly-skill/scripts/template.py adapt \
 #   --mapping /app/work/layout_mapping.json --outline /app/work/outline.json \
 #   --out /app/output/deck.pptx --report /app/work/deck.adaptation.json
 
-# 重开 PPTX + zip 完整性 + 源内容核对 + PDF/PNG 实际页数/数量核对。
+# 重开 PPTX + zip + 源内容/表格 + 逐页 shape 边界/图片纵横比 + PDF/PNG 数量核对。
 python /skills/weekly-skill/scripts/template.py verify-artifacts \
   --pptx /app/output/deck.pptx --source /input/source.pptx \
+  --expectations /app/work/deck.adaptation.json --expected-slides 10 \
   --template /input/template.pptx --pdf /app/output/deck.pdf \
   --png-dir /app/output/png --output /app/work/verification.json
 
@@ -63,7 +64,7 @@ python /skills/weekly-skill/scripts/template.py finalize \
   --output /app/output/result.json
 ```
 
-`adapt` 同时生成 `deck.pptx`、适配报告、`template_map.json` 和 `deviations.json`，保存后重开核对页数、文本、图片、备注及继承关系。缺槽位时只在该页版心内增加 shape 并记录 deviation；不硬编码 `layout[1]` 或 placeholder `idx=1`，不丢未映射内容。映射找不到、内容写不全或重开验证失败即失败，不能写成 success。
+`adapt` 同时生成 `deck.pptx`、适配报告、`template_map.json` 和 `deviations.json`，保存后重开核对页数、文本、表格、图片、备注及继承关系。源表格不再压平进正文：逐页保留 rows/columns/cells，并用 `add_table` 真实重建；源 left/top/width/height 按源 slide 归一化后仿射映射到目标分配区域，重开后逐格核对文本、行列数及目标 box（2 EMU 容差）。表格无法读取、结构不一致或无法放置会明确失败，绝不静默遗漏。缺槽位时只在该页版心内增加 shape 并记录 deviation；不硬编码 `layout[1]` 或 placeholder `idx=1`，不丢未映射内容。映射找不到、内容写不全或重开验证失败即失败，不能写成 success。
 
 ## 输入约定（Harbor runtime）
 
@@ -114,18 +115,20 @@ python /skills/weekly-skill/scripts/template.py finalize \
 
 图片 `fit` 为 `contain`（完整保留、报告留白）或 `fill`（等比填满、对称裁切）。可用 `box: {"left": 1, "top": 8, "width": 10, "height": 6, "unit": "cm"}` 指定页内位置；未指定时优先使用实际 PICTURE 槽位，槽位不足则在版心网格补 shape。
 
+可选表格格式为 `tables: [{"rows": 2, "columns": 2, "cells": [["指标", "数值"], ["准确率", "98.6%"]]}]`；源 deck 自动提取时还带 `source_box`/`source_slide_size`。outline 表格可像图片一样给显式 `box`，未给几何时使用分配区域；`cells` 与行列声明不符会失败。
+
 ## 核心流程（按序执行）
 
 1. **读边界**：读 `case.json`/`task.md`，确定源材料、模板路径与 `output_contract`。
 2. **检查依赖**：确认 `python-pptx` 和渲染器是否真实可用；脚本不自动安装。缺少 `python-pptx` 时 Agent 可按环境用 `python -m pip install python-pptx` 安装并重试，安装/网络失败或重试后仍不可用才以依赖原因记 partial；不假写产物。
 3. **读模板结构**：读取 master/layout 的 partname、placeholder 类型和几何、theme 可读的字体与颜色。
-4. **提取内容**：按源页或大纲提取标题、正文、表格文本、图片和备注；不静默丢弃。
-5. **实际适配**：按页面角色选真实 layout，写标题/正文/图片/备注；缺槽位在版心补 shape 并记录。
+4. **提取内容**：按源页或大纲提取标题、长正文、表格结构及逐格文本、图片和备注；不静默丢弃。
+5. **实际适配**：按页面角色选真实 layout，写标题/正文/图片/备注，并用真实 table shape 重建表格；缺槽位在版心补 shape 并记录。
 6. **版式约束**：固定版心内定位对齐；文本溢出用换行、分页或不损原意的精简，不把字号压到不可读。
 7. **字体颜色**：沿用主题字体色；需要回退时用 `font-discovery` 并记录，不猜主题值。
 8. **图表适配**：contain/fill 均保持宽高比；fill 报告四边 crop，contain 报告留白与偏移。
 9. **批量一致性**：仅在相同 `layout + role` 组内比较页脚/页码/标题位置/字号；空页和缺字段失败。
-10. **重开与渲染验证**：重开 PPTX、检查 zip、逐页核对内容；真实导出 PDF/PNG 后核对页数/数量和可读性。
+10. **重开与渲染验证**：重开 PPTX、检查 zip、逐页核对内容/表格、shape 边界和图片纵横比；真实导出 PDF/PNG 后核对页数/数量和可读性。
 11. **最终落盘**：先写 draft，再用 `finalize` 严格核对契约、case_id 与产物；正常路径须完成首次写后重读、写入 `reread_verified=true` 及最终重读。
 
 ## 模板套用（母版/版式/占位符继承）
@@ -158,12 +161,15 @@ python /skills/weekly-skill/scripts/template.py finalize \
 
 `verify-artifacts` 的证据范围：
 
-- PPTX：zip `testzip`、必要 part、python-pptx 重开、实际页数、逐页文本/正文/备注/图片盘点；提供 `--source` 或适配报告时逐项比对，否则明确“内容完整性未证明”。
+- PPTX：zip `testzip`、必要 part、python-pptx 重开、真实 slide 尺寸、实际页数、逐页文本/正文/备注/图片/表格盘点；提供 `--source` 或适配报告时逐项比对，否则明确“内容完整性未证明”。表格另核对表格数、rows/columns、逐单元格原始文本及适配报告中的目标 box（2 EMU 容差）。
+- shape 边界：逐页只枚举 `slide.shapes` 顶层 shape，group 按整体外框；不把 layout/master 装饰算成 slide shape。left/top/right/bottom 相对真实 slide 尺寸，允许 12700 EMU（1 pt，约 0.035278 cm）的细小越界；负尺寸或超过该容差的严重越界写入 `shape_bounds.issues` 并使验证失败。
+- 图片纵横比：能读取原生尺寸时，以 crop 后有效原生宽高比对比 shape 声明宽高比，相对误差容差 1%；超过即记 `stretch_suspected`/issue。适配报告既有 contain/fill 记录随图片盘点保存，fill 的非零 crop 标为 `intentional_crop`，不会把有意裁切本身误报为拉伸；不把不可读原生尺寸伪称已核验。
 - PDF：优先使用已有 pypdf/PyMuPDF/pdfinfo 读取实际页数；都不可用时才尝试未压缩页对象的二进制扫描并标注限制。
 - PNG：检查真实文件、PNG signature/IHDR/IEND 和尺寸，再比较有效 PNG 数与 PPTX 页数。
 - `render_ok` 只由实际导出件可读性及数量核对计算；未提供导出件时为 `null`。
 - `matches_pptx=true` 仅表示 **PDF/PNG 可读且页数/数量匹配**，报告中的 `matches_scope` 不声称逐像素一致。
 - `visual_qc` 在未实际逐页视觉审查时保持 `null` 并给原因；不能由计划、页数一致或文字推理改成 true。
+- 显式声明的 `--source`/`--expectations` 必须真实存在且为文件；缺失时结果为 `partial` 并列出声明路径，不能回退成“仅盘点”或静默改用其他报告。独立命令缺省时仍可找同名 `.adaptation.json`；finalize 不使用这种隐式回退。
 
 ## 输出契约与 finalize
 
@@ -175,6 +181,11 @@ python /skills/weekly-skill/scripts/template.py finalize \
 {
   "case_id": "<与 case.json 完全一致>",
   "status": "success",
+  "source": {"path": "/input/source.pptx"},
+  "template": {"path": "/input/template.pptx"},
+  "adaptation_report": {"path": "/app/work/deck.adaptation.json"},
+  "expected_slides": 10,
+  "report": {"adaptation_report": {"path": "/app/work/deck.adaptation.json"}},
   "template_map": [{"layout": "Title Slide", "master_partname": "/ppt/slideMasters/slideMaster1.xml"}],
   "deck": {"path": "/app/output/deck.pptx", "slide_count": 10, "editable": true, "inheritance_ok": true},
   "export": {"path": "/app/output/deck.pdf", "render_ok": true, "matches_pptx": true, "matches_scope": "page_count"},
@@ -184,7 +195,9 @@ python /skills/weekly-skill/scripts/template.py finalize \
 }
 ```
 
-`case_id` 不一致/缺失、契约不可识别、必需字段缺失、产物不存在或为空、draft 声称 success 但明确验证字段为 false，都会强制写成 `partial` 并列出 `status_reason`。正常路径先写结果并完整重读比较，一致后才写入 `finalization.reread_verified=true`，再做一次完整重读比较；不一致会报错并形成带原因的 partial。finalize 本身成功落盘时命令返回 0；完成度只看 JSON 的 `status`。finalize 不代替 `verify-artifacts`，不独立重开或渲染验证 PPTX/PDF/PNG。
+draft 应显式提供 `source`、`template`、`adaptation_report` 与 `expected_slides`；`report.adaptation_report` 是顶层 `adaptation_report` 的等价写法（示例明确展示两者指向同一报告，实际至少保留一种），`deck.slide_count` 可在未写顶层 `expected_slides` 时提供预期页数。这些相对路径均以最终 `result.json` 所在目录解析。finalize 只复验这些显式声明，不猜测 source/template/report 路径，也绝不把 `verification.path` 当作 expectations；`finalize_evidence.declared_inputs` 记录本次实际传入参数，`evidence_scope`/`limitations` 记录内容、模板继承与导出件核验边界。声明的 source/expectations 缺失或不可读时必须 partial，不能静默降级为仅盘点。
+
+`case_id` 不一致/缺失、契约不可识别、必需字段缺失、产物不存在或为空、draft 声称 success 但明确验证字段为 false，都会强制写成 `partial` 并列出 `status_reason`。真实 PPTX 始终必需：draft 必须通过 `deck.path`/`pptx` 声明它；finalize 每次直接调用现有 `verify-artifacts`，同时核验 draft 声明的 PDF/PNG，并用本次独立结果覆盖 `verification`，记录 `evidence_scope`/`finalize_evidence`。假 PPTX、缺 PPTX 声明或任一独立核验失败均会 partial，不能靠 draft 自报 `verification.ok=true` 成功。正常路径先写结果并完整重读比较，一致后才写入 `finalization.reread_verified=true`，再做一次完整重读比较；不一致会报错并形成带原因的 partial。finalize 本身成功落盘时命令返回 0；完成度只看 JSON 的 `status`。它复用独立验证实现，但不执行新的逐页人工视觉审查，`visual_qc` 仍保持 null。
 
 ## 异常处理
 
@@ -195,6 +208,8 @@ python /skills/weekly-skill/scripts/template.py finalize \
 | 映射或 layout 不存在 | 适配失败；列出可用 layout，不随便回退到 layout[1] |
 | 模板缺槽位 | 版心内增加 shape，写 deviation；内容不能遗漏 |
 | 图片/备注读写失败 | 验证失败并 partial，不把缺失内容当作完成 |
+| 表格读取/重建失败 | 明确报错或 partial；禁止只保留压平文本、静默丢表格 |
+| shape 负尺寸/严重越界、图片疑似拉伸 | 记 issue、验证失败并 partial；小越界仅豁免 12700 EMU 内 |
 | 文本溢出 | 换行、分页或忠实精简；不把字号压到不可读 |
 | PDF/PNG 未生成、不可读、页数不符 | `render_ok=false` 或 null，最终 partial |
 | 未做视觉检查 | `visual_qc=null` + 原因；不声称视觉一致 |
@@ -203,9 +218,9 @@ python /skills/weekly-skill/scripts/template.py finalize \
 ## 输出前硬门（缺一即 partial）
 
 1. 模板真实套用，逐页继承与 part 保留由重开/hash 证据支持。
-2. 标题、正文、图片、备注无静默遗漏，新增 shape 均有 deviation。
-3. 文本不溢出、字号可读，字体色与图表处理有依据。
+2. 标题、正文、表格、图片、备注无静默遗漏；表格逐格/行列/位置核验通过，新增 shape 均有 deviation。
+3. 文本不溢出、字号可读，字体色与图表处理有依据；无未解释的 shape 严重越界或图片拉伸。
 4. 一致性按 layout/role 分组，无空页/缺字段被放过。
-5. PPTX 重开和 zip 完整性通过；PDF/PNG 来自真实渲染且数量匹配。
+5. 真实 PPTX 重开和 zip 完整性通过；finalize 独立复验成功；PDF/PNG 来自真实渲染且数量匹配。
 6. `visual_qc`、依赖失败和解析限制诚实标注，计划不等于证据。
 7. `result.json` 仅由 finalize 生成，case_id、状态、契约字段与真实产物一致；success 的正常落盘结果必须有 `finalization.reread_verified=true`。
