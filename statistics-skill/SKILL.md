@@ -23,9 +23,15 @@ description: >-
 
 ## 运行时工具优先（主路径，必读）
 
-Harbor 运行时已内置 `scientific-python`（跑 Python，含 NumPy/Matplotlib/SciPy）。**主路径用 `scientific-python` 执行 `scripts/stats.py`**；脚本用 SciPy（`scipy.stats`）做准确的正态性检验、方差齐性检验与 p 值，SciPy 不可用时降级为纯标准库近似并**在 `method_note` 里声明**。
+优先运行 `scripts/stats.py`。有 SciPy 时用 SciPy 做 Shapiro-Wilk、Levene 与相应检验；无 SciPy 时，t/F/卡方尾概率用不完全 beta 与上尾 regularized gamma Q 计算，**不用双侧正态近似冒充卡方 p 值**。Shapiro/Levene 不可用时状态为 `unavailable`，不会据此宣称非正态并自动切换非参数检验。
 
-脚本只是**确定性计算助手**；**它失败就跳过，绝不阻塞主任务**——直接用推理按下面的流程完成统计并写证据，照样产出完整 `result.json`。
+诊断子命令只向 stdout 或显式 `/app/work` 文件写中间结果，**不会自动创建或覆盖 `/app/output/result.json`**；输入错误、计算不可用或校验失败时 CLI 非零。最终只能由以下命令写 `result.json`：
+
+```bash
+python scripts/stats.py finalize --case /input/case.json --draft /app/work/result_draft.json --output /app/output/result.json
+```
+
+`finalize` 严格复制 `case_id`，草稿必须显式提供合法 `status`：`success`/`partial`/`unable_to_judge`/`refused`；缺失或非法时写 `partial` 与具体 `status_reason`，绝不默认成功。它检查可识别契约中的必填顶层字段、空值及显式必需产物；`uncertainty`/`unreported`/`conflicts`/`change_log`/`warnings`/`limitations` 等诊断字段可用 `[]` 或 `{}` 明确表示无发现，其他核心结果字段仍不得为 `null`、空串、空数组或空对象。其他校验问题写 `partial` 与 `status_reason`，未知形态写 `unmapped`/`uncertainty`，写后重读核验。可识别字段声明为字符串数组，或对象的 `required`/`required_fields`/`fields`（也支持 JSON Schema `properties`）；必需产物用 `required_artifacts`/`artifacts` 路径数组显式声明，相对路径以最终 `result.json` 所在目录解析。其他形态不猜测。
 
 ## 何时使用
 
@@ -52,12 +58,12 @@ Harbor 运行时已内置 `scientific-python`（跑 Python，含 NumPy/Matplotli
    - 重复记录：主键 + 近似归一去重，保留依据写明。
    - 字段口径：数值/文本类型修复、单位换算留映射。
 5. **描述统计**：`scripts/stats.py describe` 输出 n、缺失数、均值/中位数、SD/IQR、min/max、四分位数、偏度、峰度；每个统计量标口径（如"均值，含/不含缺失，单位"）。
-6. **假设检验（选方法前必做）**：连续结局的每组做 **Shapiro-Wilk 正态性**（n<5000）；方差齐性用 **Levene**；记录 p 值与结论。
-7. **选方法与推断**：按「检验方法选择表」选；算出统计量、自由度、p 值、方向。
-8. **效应量与置信区间**：按设计算 Cohen's d / Hedges' g / η² / Cramér's V，给 CI 与大小判定。
-9. **多重比较校正**：多组两两比较用 Tukey HSD（方差分析后）或 Holm/Bonferroni；写清校正方法与校正后 p。
+6. **假设检验（选方法前必做）**：连续结局的每组做 **Shapiro-Wilk 正态性**（3≤n≤5000）；方差齐性用 **Levene**；状态只能是 `supports`/`rejects`/`unavailable`，并记录 p。`unavailable` 不等于拒绝正态。
+7. **选方法与推断**：按「检验方法选择表」选；算出统计量、自由度、p 值、方向。相关分析必须按原始行做 x/y **联合 complete-case**，记录排除行，不能分别删缺失后截断。配对比较必须提供并校验 `pair_id`。
+8. **效应量与置信区间**：按设计算 Cohen's d / Hedges' g / η² / Cramér's V，给 CI 与大小判定；CI 必须对应所报效应量。
+9. **多重比较校正**：多组两两比较用 Tukey HSD（方差分析后）或 Holm/Bonferroni；写清校正方法与校正后 p。可执行 `python scripts/stats.py posthoc /app/work/data.json --outcome y --group group --method holm -o /app/work/posthoc.json`；`--method tukey` 仅在 SciPy/statsmodels 可用时给结果，否则明确 `unavailable`。
 10. **结果解释与图表**：把结论翻译成科研表述；按数据选图（连续-连续散点、分组-连续箱线/小提琴、分类-分类堆叠条形）；图与统计数字一致。
-11. **产出 `result.json`**：写入 `/app/output/result.json`，字段见「输出契约」。
+11. **草稿与最终落盘**：先写 `/app/work/result_draft.json`，再执行上面的精确 `finalize` 命令；这是唯一写 `/app/output/result.json` 的步骤。
 
 ## 检验方法选择表（选错即失分，务必照此）
 
@@ -68,7 +74,8 @@ Harbor 运行时已内置 `scientific-python`（跑 Python，含 NumPy/Matplotli
 | 两组独立 | 连续 | 非正态 | Mann-Whitney U |
 | 两组配对 | 连续 | 差正态 | 配对 t |
 | 两组配对 | 连续 | 差非正态 | Wilcoxon 符号秩 |
-| 三组及以上独立 | 连续 | 正态 + 方差齐 | 单因素 ANOVA |
+| 三组及以上独立 | 连续 | 正态 + 方差齐 | 单因素 ANOVA（报告 df1/df2） |
+| 三组及以上独立 | 连续 | 正态 + 方差不齐 | Welch ANOVA（报告 df1/df2） |
 | 三组及以上独立 | 连续 | 非正态 | Kruskal-Wallis |
 | 三组及以上重复测量 | 连续 | 正态/球形 | 重复测量 ANOVA（球形不成立用校正） |
 | 三组及以上重复测量 | 连续 | 非正态 | Friedman |
@@ -77,15 +84,17 @@ Harbor 运行时已内置 `scientific-python`（跑 Python，含 NumPy/Matplotli
 | 相关性 | 连续-连续 | 正态 | Pearson r |
 | 相关性 | 连续-连续/序数 | 非正态 | Spearman ρ |
 
-**禁止**：三组数据塞进两样本 t 检验；非正态小样本套参数方法；多重比较不校正；只报 p 值不报效应量与 CI。
+**禁止**：三组数据塞进两样本 t 检验；非正态小样本套参数方法；多重比较不校正；只报 p 值不报效应量与 CI；把 `unavailable` 当作“已证明非正态”。方差齐性不可用但各组正态性支持时，采用不假定等方差的 Welch 方法并注明；正态性不可用时自动推断状态也为 `unavailable`，CLI 非零。
+
+配对命令必须写 `--pair-id`，例如 `python scripts/stats.py compare /app/work/data.json --outcome y --group time --paired --pair-id subject_id -o /app/work/paired.json`。每个 `pair_id` 必须在两组各出现一次；重复、缺组、缺 `pair_id` 都报错，不能按筛选后的数组 `zip`。
 
 ## 效应量与置信区间（必须给，判定阈值）
 
-- **独立两组均值差**：Cohen's d = (m1−m2)/s_pooled；|d|：0.2 小 / 0.5 中 / 0.8 大；小样本用 Hedges' g（去偏）；给 d 的 95% CI（非中心 t 法）。
+- **独立两组均值差**：Cohen's d = (m1−m2)/s_pooled；|d|：0.2 小 / 0.5 中 / 0.8 大；小样本用 Hedges' g（去偏）。脚本主报 Hedges' g，其 CI 也是 **g 的正态近似区间** `g ± z·sqrt((n1+n2)/(n1·n2)+g²/(2(n1+n2)))`，不是非中心 t 区间；不得把 d 的 CI 错配给 g。
 - **配对**：Cohen's dz = mean(diff)/SD(diff)。
 - **ANOVA**：η² = SS_between/SS_total（0.01 小 / 0.06 中 / 0.14 大），更推荐 ω²（去偏）。
-- **分类关联**：Cramér's V = sqrt(χ²/(n·min(r−1,c−1)))；0.1 小 / 0.3 中 / 0.5 大。
-- **置信区间**：均值 CI = mean ± t_{α/2,df}·SE；关键估计都配区间，并说明"区间是估计的不确定范围，不是个体取值范围"。
+- **分类关联**：行类别和列类别分别取各自观测值，列联表可为 r×c 非方阵。Cramér's V 始终由未作 Yates 校正的 Pearson χ² 计算：sqrt(χ²/(n·min(r−1,c−1)))；即使主报 Fisher，也绝不拿 odds ratio 代入。V=0 标 negligible，不标 large。
+- **置信区间**：均值 CI = mean ± t_{1−α/2,df}·SE，t 临界值由实际自由度的逆 CDF 求取，不用最近自由度查表或在大样本直接换成 1.96；关键估计都配区间，并说明"区间是估计的不确定范围，不是个体取值范围"。
 
 ## 结果解释（区分统计显著与实际意义）
 
@@ -140,7 +149,7 @@ Harbor 运行时已内置 `scientific-python`（跑 Python，含 NumPy/Matplotli
 
 ## 输出前硬门（写完 result.json 必查，缺一即 partial）
 
-1. **逐字段填满**：`output_contract` 每字段有值或明确 `missing/not_reported/unable`。
+1. **逐字段核验**：`output_contract` 必填顶层字段不得缺失；`uncertainty`/`unreported`/`conflicts`/`change_log`/`warnings`/`limitations` 等诊断字段可用 `[]` 或 `{}` 表示无发现，其他核心结果字段不得为 `null`、空串、空数组或空对象。无法提供时由 `finalize` 写 `partial` 与原因，不能用占位符冒充成功。
 2. **假设先行**：连续结局的组间比较前，已做并记录正态性 + 方差齐性检验。
 3. **方法匹配**：检验方法与分布、组数、配对/独立、方差齐性匹配（见选择表）。
 4. **效应量 + CI**：关键结论有效应量、大小判定、置信区间，不止 p 值。

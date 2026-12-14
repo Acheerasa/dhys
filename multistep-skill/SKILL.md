@@ -1,147 +1,146 @@
 ---
 name: multistep-data-analysis
 description: >-
-  把一条科研数据分析任务从原始表推进到可交回的报告：在同一环境里串通导入与字段对齐、
-  清洗与异常处理、统计分析与假设校验、可视化与图表选型、报告生成与数字回填五段，
-  每段落检查点并记录行数/口径影响，保留可重跑的证据链（日志、版本、随机种子、中间产物），
-  失败可从最近检查点回退续跑。当任务需要多步骤数据分析、端到端分析编排、报告生成或
-  数字回填时使用。
+  用可恢复的五阶段流水线把 CSV/TSV/JSON 原始表推进到统计、真实 PNG+PDF 和 Markdown 报告：
+  原样快照与字段对齐、非破坏清洗、描述统计与 complete-case 相关、按类型绘图、同源报告。
+  每阶段记录路径/SHA256/行数/状态，resume 仅跳过哈希匹配阶段，最后显式 finalize result.json。
 ---
 
-# 多步骤数据分析 Agent（multistep-data-analysis）
+# 多步骤数据分析（multistep-data-analysis）
 
-把"一批原始表格 + 一句需求"变成"能放进组会材料的报告"，关键是**五段在同一环境里串通、每段可复算、证据链可重跑**。
+核心是可重跑的证据链，而不是只生成一个结论或停在 profile/checkpoint。脚本提供**最小但真实的 run/resume**：五阶段顺序执行，任一阶段失败即停止并写 failed，后续阶段不能伪报完成。
 
-科研人员交给 Agent 的不是一道干净编程题，而是：这份实验记录里缺失值和重复记录怎么处理、几个分组有没有差异、结果该画成什么图、最后给一份说明。任何一段口径走偏，后面数字和图形就整体失真；只剩一个结论和一张截图、说不清洗掉了多少行、失败只能从头再来——这样的产出进不了科研流程。
+## 已实现能力边界（必须如实说明）
 
-## 运行时工具优先（主路径，必读）
+`run/resume` 当前只支持：
 
-Harbor 运行时内置 `scientific-python`（Python + NumPy/Matplotlib/SciPy）、`pdf-text-tool`、`pdf-render-tool`、`ocr-tool`、`latex-compiler`、`office-renderer`、`font-discovery`。**主路径用 `scientific-python` 跑脚本**；脚本失败就跳过，用推理完成并写证据，绝不空输出。图与可编辑产物必须真实生成到 `/app/output/`。
+- CSV/TSV/JSON；JSON 为行对象、`{"records":[...]}` 或等长列数组。
+- 原样快照、字段类型/缺失/唯一值对齐；不猜单位，不自动多表连接。
+- 非破坏清洗：标记文本缺失和重复，保留所有行，不自动插补、去重或异常剔除。
+- 数值描述统计（n、缺失、均值、样本 SD、分位数、范围）和成对 complete-case Pearson r。
+- 按数据类型自动选一张图：两个及以上数值列→前两列散点；一数值+分类→箱线；仅数值→直方图；仅分类→零基线计数条图。
+- 真实 PNG 300dpi + PDF、实际执行源码副本、图注、调用记录、Markdown 报告和检查点。
 
-## 何时使用
+**未实现**：runner 的数据库读取/连接、多表 join、领域规则清洗、自动 Shapiro/Levene/t/ANOVA/非参数检验、效应量或 CI、因果结论。独立 `read-data` 可做简单 SQLite 只读查询，但这不等于五阶段 runner 支持数据库。需要复杂统计时必须另行明确假设、实现并验证，不能把本 runner 描述成已完成这些功能。相关分析不自动检验、不自动给 p 值。
 
-- 任务要求多步骤数据分析、端到端编排、清洗→统计→出图→报告，或数字回填。
-- 输入有 `/input/case.json`、`/input/task.md`，材料含数据表/SQLite 数据库、数据字典。
+## 主路径：run/resume，最后 finalize
 
-## 输入约定（Harbor runtime）
+脚本：`/skills/weekly-skill/scripts/pipeline.py`。
 
-- `/input/case.json`：`case_id`、材料路径、任务要求、`output_contract`。
-- `/input/task.md`：任务说明。
-- 材料：数据表（CSV/JSON）或 SQLite 数据库、数据字典。
-- 工作目录 `/app/work`（中间产物、检查点、快照），最终产物 `/app/output/`（结果、图、报告、`result.json`）。
+```bash
+python /skills/weekly-skill/scripts/pipeline.py run \
+  --case /input/case.json --data /input/data.csv \
+  --work /app/work --output /app/output
 
-**先读 `case.json`、`task.md`、数据字典，再动数据。** 实际输入文件与字典是唯一事实依据。
+# 数据、case、源码或任一输入输出哈希变化时，只重跑受影响阶段；全部匹配才跳过。
+python /skills/weekly-skill/scripts/pipeline.py resume \
+  --case /input/case.json --data /input/data.csv \
+  --work /app/work --output /app/output
 
-## 五段流水线（按序执行，每段落检查点）
-
+# 所有阶段和人工补充完成后，finalize 必须最后执行；run/resume 不写 result.json。
+python /skills/weekly-skill/scripts/pipeline.py finalize \
+  --case /input/case.json \
+  --draft /app/work/result_draft.json \
+  --output /app/output/result.json
 ```
-S0 读边界与语义 ─► S1 导入与字段对齐 ─► S2 清洗与异常 ─► S3 统计与假设 ─► S4 可视化 ─► S5 报告与数字回填
-    │                 │                  │               │                │              │
-  case/task/字典     field_map.json    clean.json      stats.json       figures/       report.md
-                                                                                       + result.json
-```
 
-**每段产物落盘到 `/app/work/checkpoints/`**，写 `checkpoints.json` 记录：阶段名、输入、输出、规则、行数/列数变化、耗时、版本。失败时从最近检查点续跑，不从头重做。
+`--output` 是产物目录，不是 result 文件。`run` 重新执行五阶段；`resume` 逐阶段比较本次输入与检查点输入的绝对路径和 SHA256，并重算所有声明输出的 SHA256。**只有检查点 status=complete 且输入、输出哈希全部一致才跳过**；缺文件、篡改、源码变化或输入变化都会重跑。失败检查点写 `status=failed` 和原因，run/resume 返回非零并生成 partial 草稿。
+
+普通 `read-data/field-align/profile/checkpoint/report` 也只写其明确指定产物，**不自动覆盖 `/app/output/result.json`**。
+
+## 五阶段实际产物
+
+```text
+S1 import    raw_snapshot/<原文件>, aligned.json, field_map.json
+S2 clean     clean.json, cleaning.json
+S3 stats     stats.json
+S4 visualize output/analysis_figure.{png,pdf,py}, figure_spec.json, caption, invocation
+S5 report    output/report.md
+             checkpoints/{import,clean,stats,visualize,report}.json
+             checkpoints/manifest.json, work/result_draft.json
+最后          finalize -> output/result.json
+```
 
 ### S1 导入与字段对齐
 
-- 读所有相关表/库（SQLite 用 `sqlite3`，多表用主键/外键关联），记录来源、版本、行数列数。
-- **字段对齐**：逐字段产出 `field_map`（原始名 → 规范名/语义/类型/单位/分类水平）；识别字段名不一致、类型混淆（数值存成文本）、单位量纲差异、跨表主键对不齐；不猜测，写 `uncertainty`。
-- 原样快照到 `/app/work/raw_snapshot/`，后续只处理副本。
+- 原始文件先复制到 `/app/work/raw_snapshot/`，之后只读快照。
+- 记录原始来源、行列数、字段 inferred_type、missing、unique、unit。单位未知必须标 `unknown(查字典)`。
+- 空表、重复表头、不等长 JSON 列或缺字段直接失败，不猜修复。
 
-### S2 清洗与异常（记录行数影响，不静默）
+### S2 清洗与行数影响
 
-- 缺失值：按字典区分哨兵；只标注或写明删除依据，**不均值填充、不整行删了不说**。
-- 异常值：物理上下限 + 分布诊断；剔除写理由。
-- 重复：主键 + 近似归一去重，保留依据。
-- **每步记录 `rows_before`/`rows_after`/`rule`/`reason`**，产出清洗后的表 + 影响日志；换一份同结构数据也能照规则跑。
+- 默认只标注常见文本缺失 token，不把 `-999` 等数值擅自当缺失；领域哨兵需字典依据。
+- 重复行报告但保留；无任务依据不均值填充、不整行删除、不去重、不剔异常。
+- `cleaning.json` 每步写 `rows_before/rows_after/rows_removed/rule/reason`；本 runner 默认前后行数相同。
 
-### S3 统计分析与假设校验
+### S3 描述统计与相关
 
-- 描述统计：n、中心、离散、分位数、形态，标口径与单位。
-- **假设先行**：连续结局每组 Shapiro-Wilk 正态性（n<5000）+ Levene 方差齐性，记录 p 与结论。
-- **选方法**：两组 t/Welch/Mann-Whitney，配对 t/Wilcoxon，多组 ANOVA/Kruskal-Wallis，分类卡方/Fisher，相关 Pearson/Spearman；**三组不塞 t 检验、非正态小样本不套参数法**。
-- **效应量 + CI**：Cohen's d/Hedges' g/η²/Cramér's V，附大小判定与区间。
-- **多重比较**：Tukey HSD / Holm / Bonferroni，写清校正。
-- 产物 `stats.json`：统计量、自由度、p 值、效应量、区间、方向、假设结论、方法选择依据。
+- `stats.json` 的 SD 明确为样本 SD；n<2 时为 null。
+- 每对 Pearson r 只用该两列均非缺失且可解析的行，写 `complete_case_n`；零方差或 n<2 时 r=null 并给原因。
+- `inferential_tests=[]`，`p_value=null`。没有设计和假设就不自动检验，不把相关当因果。
 
-### S4 可视化与图表选型
+### S4 真实可视化
 
-- 按数据类型与目的选图型并写理由，**写明不推荐图型的原因**（无序分类不画饼图、时间序列不画并列柱、连续量比较基线从 0 起）。
-- 编码：位置/长度给关键量、颜色给类别、**不用面积/角度编码数值**、对数轴必标注。
-- 误差线写清 **SD/SEM/CI** + 样本量；显著性标方法 + 校正。
-- 配色色盲安全（Okabe-Ito）+ 灰度检查；导出矢量 PDF（字体嵌入）+ PNG 300dpi，尺寸匹配栏宽。
-- 图上每个元素与源数据**逐元素核对一致**。
+- 图型由实际字段类型选择；散点用两列 complete-case，箱线保留组内观测分布，直方图用非缺失数值，计数条图零基线。
+- 不自动添加误差线、拟合线或显著性。PNG 重读实测 dims/DPI/SHA256，PDF 检查文件头和 EOF。
+- `analysis_figure.py` 是实际执行的 pipeline 源码副本，`figure_invocation.json` 保存重跑命令；图注写明 n 和未绘制的统计标注。
 
-### S5 报告生成与数字回填
+### S5 同源报告
 
-- 生成 `report.md`（或按 `output_contract` 指定格式）：正文、表格、图同源，数字从 `stats.json` 回填，**不手敲**。
-- 报告含：数据口径、清洗规则与影响、统计结论（p + 效应量 + CI）、图件引用、剩余不确定性与人工确认项、版本与口径说明。
-- 可更新：改 `stats.json` 或图 → 报告数字/引用同步更新，保持同源。
+- `report.md` 的字段表、描述统计、相关和图注直接由中间 JSON 生成，不手敲另一套数字。
+- 报告包含数据口径、清洗影响、统计表、图件引用、能力边界和不确定性；生成后检查无 `{{...}}` 残留。
 
-## 证据链与可复现
+## 检查点、manifest 与恢复
 
-- `checkpoints.json`：每段输入/输出/规则/行数变化。
-- `logs/`：每段命令、脚本、随机种子、依赖版本（`python`/`scipy`/`matplotlib` 版本）。
-- `raw_snapshot/`：原始数据快照。
-- 结论里的每个数字都能从 `stats.json` 追溯到清洗后的表和原始快照。
+每阶段 checkpoint 和 manifest 记录：
 
-## 异常处理
+- `stage/status`：成功为 complete，异常为 failed；不写虚假完成。
+- `inputs/outputs`：每项绝对路径、SHA256、字节数；数据类产物带 n_rows。
+- 阶段级 `n_rows/rows_before/rows_after`；可视化阶段 n_rows 是实际绘制行数。
+- manifest 的 `pipeline_status` 为 running/success/failed，能力边界随清单保存。
 
-| 情况 | 处置 |
-|---|---|
-| 空表/列缺失/类型不符 | `status=unable_to_judge` 或 `partial`，说明缺什么，不猜 |
-| 数值存成文本 | 先解析，失败标 `parse_error` |
-| 缺失/异常/重复 | 只标注或写删除依据，记录行数影响 |
-| 除零/组内方差为 0 | 不做该检验，标 `degenerate` |
-| 正态性/方差齐不满足 | 改非参数或 Welch，写清 |
-| 多重比较 | 校正并写方法 |
-| 类别过多/中文字体缺失 | 分面或 `font-discovery` 定位，找不到标 `uncertainty` |
-| 数据库连接失败/权限不足 | `status=unable_to_judge`，说明缺什么 |
-| 某段失败 | 从最近检查点续跑，不从头重做 |
+恢复不是“看到文件就跳过”：输入hash、输出hash和 complete 状态三者缺一不可。某阶段重跑后，后续阶段以其新产物hash决定是否可跳过。
 
-## 输出契约（result.json）
+## 独立报告数字回填
 
-字段以 `case.json` 的 `output_contract` 为准，同时尽量给出：
+只接受三个明确路径，不搜索模板、不猜数据或输出：
 
-```json
-{
-  "case_id": "<原样复制>",
-  "status": "success | partial | unable_to_judge | refused",
-  "status_reason": "<非 success 必填>",
-  "pipeline": ["import", "clean", "stats", "viz", "report"],
-  "data_summary": {"source": "...", "n_rows": 150, "n_cols": 5},
-  "field_map": [{"raw": "sep_len", "name": "sepal_length", "type": "continuous", "unit": "cm"}],
-  "cleaning": {"rows_before": 150, "rows_after": 150, "steps": [{"rule": "...", "rows_removed": 0, "reason": "..."}]},
-  "statistics": {"test": "one-way ANOVA", "p": 0.002, "effect_size": {"type": "eta-squared", "value": 0.1}, "assumptions": {"normality": "...", "variance": "..."}},
-  "figures": [{"path": "/app/output/fig1.png", "format": "PNG", "dpi": 300}],
-  "report": {"path": "/app/output/report.md", "numbers_from": "stats.json"},
-  "checkpoints": [{"stage": "clean", "rows_after": 150, "status": "ok"}],
-  "evidence": [{"claim": "p=0.002", "source": "stats.json -> scipy f_oneway"}],
-  "uncertainty": [], "unreported": [], "conflicts": [], "change_log": []
-}
+```bash
+python /skills/weekly-skill/scripts/pipeline.py report \
+  --template /app/work/report.template.md \
+  --data /app/work/stats.json \
+  --out /app/output/report.md
 ```
 
-- **部分完成也先落盘**，诚实标注，再增量改进（预算 64 请求 / 900 秒 / 16384 tokens）。
+优先精确 dotted key；仅当 leaf 唯一时允许简写。未解析 key、同 leaf 多候选、未闭合或残留 `{{...}}` 都会：保留可见占位符、写 `filled:false`、`status=partial`、具体 `status_reason`，进程返回非零。绝不把残留模板报告为 `filled:true`。
 
-## 输出前硬门（缺一即 partial）
+## result 草稿与 finalize
 
-1. **五段串通**：导入→清洗→统计→出图→报告在同一环境跑完，中间产物齐全。
-2. **行数影响记录**：清洗每步写 `rows_before`/`rows_after`/`rule`/`reason`，不静默丢数据。
-3. **假设先行**：组间比较前做了正态性 + 方差齐性并记录。
-4. **方法匹配 + 效应量 + CI**：检验方法与分布/组数/配对/方差齐匹配；有效应量与区间，不止 p 值。
-5. **图上数值与源数据一致**：逐元素核对。
-6. **报告同源**：正文数字/表格/图从 `stats.json` 回填，可回算。
-7. **证据链可重跑**：`checkpoints.json` + `logs/` + 快照 + 种子/版本齐全。
-8. **诚实**：字段与 `output_contract` 一致，缺失/异常/失败不静默。
+草稿包括 case_id、显式状态、pipeline、data_summary、field_map、cleaning、statistics、figures、report、checkpoints、manifest、evidence 和 uncertainty。成功草稿不代表已 finalize。
 
-## 自查清单（写 result.json 前逐项核对）
+`finalize` 最后执行并保证：
 
-- [ ] 读了 `case.json`、`task.md`、数据字典，用真实数据路径。
-- [ ] 字段映射齐全，类型/单位/主键对齐问题已识别并记录。
-- [ ] 清洗每步记录行数与分布影响，无静默删除或插补。
-- [ ] 假设检验先行，方法匹配，效应量 + CI + 多重比较校正齐全。
-- [ ] 图表选型有据，误差线/显著性/色标与源数据一致。
-- [ ] 报告数字同源可回算，含口径、版本、不确定性。
-- [ ] 检查点、日志、快照、种子/版本齐全，可重跑。
-- [ ] `result.json` 含 `case_id`，字段与 `output_contract` 一致，状态诚实。
+1. case_id 非空且草稿与 case **同值、同 JSON 类型**；状态必须显式，非 success 必须有原因。
+2. 校验可识别 `output_contract` 的 required/properties、required_fields、fields 或简单字段映射及已识别类型。
+3. 所有 path/report/manifest/checkpoint/stats 等引用产物存在且非空；PNG/PDF 可重读，声明 dims/DPI 与实测一致。
+4. success 必须有真实图、可读 report 且无残留占位符，并且 import/clean/stats/visualize/report 五阶段全部 complete。
+5. 任一失败写 partial + status_reason，绝不默认 success；原子写入后重读比较，再标 `finalization.reread_verified=true`。
+
+只有 `finalize` 写 `/app/output/result.json`。finalize 之后不要再运行会改变声明产物的普通子命令；若有改动，必须重新生成草稿并再次 finalize。
+
+## 输出前硬门
+
+1. 五阶段按序真实完成；manifest/checkpoint 的输入输出路径、SHA256、行数和状态可复核。
+2. resume 跳过项确实全部hash匹配；任何失败没有标 complete。
+3. 清洗无静默删除/插补；统计相关 complete-case n 正确，无无依据自动检验。
+4. 图按数据类型选择，PNG/PDF/代码/图注真实存在，PNG 300dpi 实测一致。
+5. 报告与 stats/figure 同源，无未解析或歧义占位符。
+6. case_id、合同字段、产物引用与阶段状态经最后的 finalize 验证；失败诚实 partial。
+
+## 本地测试
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+测试用临时小 CSV 跑通 run 和 finalize，PIL 验证 PNG、检查 PDF/绘图代码/报告，检查五阶段路径/hash/行数；resume 全匹配跳过并在 stats 被篡改后重跑；未解析和歧义占位符均 partial；报告残留占位符使 finalize 失败。无需安装依赖。

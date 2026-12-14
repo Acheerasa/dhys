@@ -10,143 +10,202 @@ description: >-
 
 # 学术 PPT 模板与格式适配（academic-ppt-template-fit）
 
-把源论文与图表**真正套进指定模板**，而不是把段落粘进默认模板。判断做没做对，看三件事：指定模板是否被真实套用（母版、版式、占位符继承关系可查）；页内内容与源论文和图表是否对得上；整册版式与导出结果能否被他人按记录复跑并逐页核对。
+把源论文、起始 deck 或输入大纲**真正套进指定模板**，而不是把段落粘进默认模板。判断是否做对，看三件事：指定模板是否真实保留（master、layout、theme 与每页继承关系可重开检查）；标题、正文、图片、备注是否与源内容一致；PDF/PNG 是否由真实渲染产生并完成数量核对。推理、计划或自报字段不能替代二进制产物。
 
-## 运行时工具（主路径，必读）
+## 运行时工具与依赖边界
 
-运行时提供 `office-renderer`（docx/pptx→PDF/PNG）、`scientific-python`、`pdf-text-tool`、`pdf-render-tool`、`font-discovery`（定位中英文字体）。
+运行时可能提供 `office-renderer`（PPTX→PDF/PNG）、`scientific-python`、`pdf-text-tool`、`pdf-render-tool`、`font-discovery`。
 
-- **读模板/写 PPTX**：`python-pptx`（`python -m pip install python-pptx`）；用 `slide_masters`/`slide_layouts`/`placeholders` 识别母版、版式、占位符结构。
-- **确定性助手脚本**：本 Skill 安装在 `/skills/weekly-skill/`，脚本绝对路径 `/skills/weekly-skill/scripts/template.py`。在 Bash 里用 `python` 或 `python3` 实际执行：
+- **PPTX 读写**：使用 `python-pptx`。脚本自身不自动安装依赖；缺少依赖时，Agent 可按题面环境执行 `python -m pip install python-pptx` 后重试。安装/网络失败或重试后依赖仍不可用，才以依赖原因记 `partial + status_reason`。源文件不可读或渲染失败同样必须 partial，不能声称已生成/验证 PPTX。
+- **确定性助手**：本 Skill 安装在 `/skills/weekly-skill/`，脚本为 `/skills/weekly-skill/scripts/template.py`。
+- **只有 `finalize` 写最终 `result.json`**。`font-scale`、`fit-figure`、`consistency`、`inspect`、`adapt`、`verify-artifacts` 不隐式创建或覆盖 `/app/output/result.json`；中间报告写 `/app/work/` 或显式报告路径。
+
+### 精确命令
 
 ```bash
 cd /app/work
-python /skills/weekly-skill/scripts/template.py font-scale --text "长标题" --width-cm 12 --base-pt 20 --min-pt 12
-python /skills/weekly-skill/scripts/template.py fit-figure --img-w 1200 --img-h 800 --box-w 10 --box-h 6
-python /skills/weekly-skill/scripts/template.py consistency pages.json
-python /skills/weekly-skill/scripts/template.py inspect template.pptx
+
+# 纯计算/诊断：只写 stdout；consistency 失败返回非零。
+python /skills/weekly-skill/scripts/template.py font-scale \
+  --text "长标题" --width-cm 12 --base-pt 20 --min-pt 12
+python /skills/weekly-skill/scripts/template.py fit-figure \
+  --img-w 1200 --img-h 800 --box-w 10 --box-h 6 --unit cm --mode contain
+python /skills/weekly-skill/scripts/template.py consistency /app/work/pages.json
+
+# 目标模板结构 + 输出 deck 的真实继承/part hash；报告不是 result.json。
+python /skills/weekly-skill/scripts/template.py inspect /input/template.pptx \
+  --deck /app/output/deck.pptx --output /app/work/inspect.json
+
+# 无 outline 时，从 source 每页读取标题、其余文本、图片与备注。
+python /skills/weekly-skill/scripts/template.py adapt \
+  --source /input/source.pptx \
+  --template /input/template.pptx \
+  --mapping /app/work/layout_mapping.json \
+  --out /app/output/deck.pptx \
+  --report /app/work/deck.adaptation.json
+
+# 有输入大纲时增加 --outline；图片路径相对于 outline JSON。
+# python /skills/weekly-skill/scripts/template.py adapt \
+#   --source /input/source.pptx --template /input/template.pptx \
+#   --mapping /app/work/layout_mapping.json --outline /app/work/outline.json \
+#   --out /app/output/deck.pptx --report /app/work/deck.adaptation.json
+
+# 重开 PPTX + zip 完整性 + 源内容核对 + PDF/PNG 实际页数/数量核对。
+python /skills/weekly-skill/scripts/template.py verify-artifacts \
+  --pptx /app/output/deck.pptx --source /input/source.pptx \
+  --template /input/template.pptx --pdf /app/output/deck.pdf \
+  --png-dir /app/output/png --output /app/work/verification.json
+
+# 最后一步才生成正式结果；case_id、契约、字段与产物缺任一项都会 partial。
+python /skills/weekly-skill/scripts/template.py finalize \
+  --case /input/case.json \
+  --draft /app/work/result_draft.json \
+  --output /app/output/result.json
 ```
 
-**必须实际执行脚本/代码生成可编辑 PPTX**（`/app/output/` 下要有可打开的 .pptx + 导出 PDF/PNG），不能用文字描述替代。
-- **渲染检查**：`office-renderer` 导出 PDF/PNG，与 pptx 逐页比对。
-- 脚本失败就跳过，用推理完成并写证据；成品、模板继承记录、导出件、偏差记录必须真实生成到 `/app/output/`，且无论成败都写 `/app/output/result.json`。
-
-## 何时使用
-
-- 任务要求 PPT 模板套用、版式适配、字体配色规范、图表适配、批量一致性校验。
-- 输入有 `/input/case.json`、`/input/task.md`，材料含论文、模板 PPTX、可能的起始 deck。
+`adapt` 同时生成 `deck.pptx`、适配报告、`template_map.json` 和 `deviations.json`，保存后重开核对页数、文本、图片、备注及继承关系。缺槽位时只在该页版心内增加 shape 并记录 deviation；不硬编码 `layout[1]` 或 placeholder `idx=1`，不丢未映射内容。映射找不到、内容写不全或重开验证失败即失败，不能写成 success。
 
 ## 输入约定（Harbor runtime）
 
 - `/input/case.json`：`case_id`、材料路径、任务要求、`output_contract`。
 - `/input/task.md`：任务说明。
-- 材料：论文（PDF/全文）、模板 PPTX、可选的起始 deck。
-- 工作目录 `/app/work`，最终产物 `/app/output/`（pptx + 导出 PDF/PNG + 模板继承记录 + 偏差记录 + `result.json`）。
+- 材料：论文、目标模板 PPTX、源/起始 deck，或单独整理的输入大纲与图片。
+- 工作目录 `/app/work`；最终产物 `/app/output/`。
 
-**先读 `case.json`、`task.md`、论文、模板，再动手。** 论文与模板是唯一事实依据。
+**先读 `case.json`、`task.md`、源材料和模板，再动手。** 源材料与模板是内容/结构的事实依据。
 
-## 核心流程（按序执行）
+### mapping 与 outline 最小格式
 
-1. **读边界**：读 `case.json`/`task.md`，确定论文/模板路径、`output_contract`。
-2. **读模板结构**：`python-pptx` 读取母版、版式、占位符（类型/位置/尺寸）、主题字体与主题色，产出 `template_map`（可查的继承关系）。
-3. **读论文 + 提取主线**：研究问题/方法/结果/结论/局限，页级主张与图表引用（与源一致）。
-4. **内容写入正确版式**：按页类型选对应版式（封面/章节/内容/图表/结论），内容写入正确占位符；占位符缺失用最接近的版式并记录。
-5. **版式约束**：固定版心内定位对齐；文本框溢出→换行/精简（保留术语），不把字号压到不可读；形成字号间距阶梯。
-6. **字体颜色**：中英字体搭配、字号层级、主题色与强调色、对比度与印刷可读性；字体缺失用 `font-discovery` 定位或回退。
-7. **图表适配**：按容器等比缩放或裁切，保留坐标轴/图例可读；统一图号与正文引用；矢量位图混排规则。
-8. **批量一致性**：整册统一页脚、页码、标题位置、留白、字号层级；校验文件完整性与导出结果。
-9. **导出校验**：`office-renderer` 导出 PDF/PNG，与 pptx 逐页比对，记录字体替换/图片丢失/备注错位。
-10. **产出**：pptx + 导出件 + 模板继承记录 + 偏差记录 + `result.json`。
-
-## 模板套用（母版/版式/占位符继承）
-
-- **读结构**：`slide_masters` → `slide_layouts` → `placeholders`，记录每版式的占位符类型/位置/尺寸，产出 `template_map`。
-- **写入正确版式**：封面用 title 版式、章节用 section header、内容用 title+content、图表用 picture 版式；不把内容硬塞进一个版式。
-- **保留主题**：用主题字体与主题色，不覆盖母版配色与页脚。
-- **占位符缺失**：用最接近的版式 + 记录 `change_log`，不新建文本框破坏母版。
-- **继承可查**：每个 slide 记录其 layout/master 来源，供复跑核对。
-
-## 版式约束（版心/溢出/阶梯）
-
-- **版心**：内容定位在固定版心内，对齐统一（左对齐/居中按页类型）。
-- **溢出处理**：标题过长→换行或精简（保留术语）；正文溢出→删冗余、分页，**不把字号压到不可读**（正文 ≥ 可读下限）。
-- **字号阶梯**：标题 / 小节 / 正文 / 注释 形成可解释的层级（如 28/20/16/12），全册一致。
-- **多图并排**：按容器均分，等宽等高，留统一间距。
-
-## 字体与颜色
-
-- **中英搭配**：中文用中文字体、西文用匹配西文字体，混排统一基线；`font-discovery` 定位。
-- **字号层级**：全册一致（标题/正文/注释/页脚）。
-- **主题色与强调色**：正文用主题色，强调用强调色；连续量不用彩虹色。
-- **对比度与印刷**：正文/背景对比度足够，色盲友好 + 灰度可辨；打印版式不依赖颜色区分。
-
-## 图表适配
-
-- **等比缩放**：图按容器等比缩放，**不拉伸变形**；超出版心时等比裁切或缩小。
-- **可读性**：缩放后坐标轴刻度、图例、标注仍可读；不可读则重绘或分页放大。
-- **图号统一**：图号与正文引用一一对应；图注与图上标注一致。
-- **矢量位图混排**：矢量图用可编辑格式，位图保 300dpi；混排时统一尺寸与边框。
-
-## 批量一致性与校验
-
-- **统一规则**：页脚、页码、标题位置、留白、字号层级全册统一应用，不只修封面和前三页。
-- **校验**：处理后逐页检查继承关系、字体、图号、占位符；导出后比对 PDF/PNG 与 pptx 一致性。
-- **偏差记录**：每处偏差写 `change_log`（改了什么、为什么、可回退）。
-
-## 输出契约（result.json）
-
-字段以 `case.json` 的 `output_contract` 为准，同时尽量给出：
+`layout_mapping.json` 按页面角色映射到**目标模板中实际存在的 layout 名称或 partname**：
 
 ```json
 {
-  "case_id": "<原样复制>",
-  "status": "success | partial | unable_to_judge | refused",
-  "status_reason": "<非 success 必填>",
-  "template_map": [{"layout": "Title Slide", "master": "Master1", "placeholders": [{"idx": 0, "type": "title"}]}],
+  "layouts": {
+    "title": "Title Slide",
+    "section": "Section Header",
+    "content": "Title and Content",
+    "default": "Title and Content"
+  },
+  "pages": [
+    {"page": 1, "role": "title"},
+    {"page": 2, "role": "content"}
+  ]
+}
+```
+
+也可将某页 `layout` 直接写在 `pages` 项；跨 master 重名时用 `{"layout": "Title Slide", "master": "Master1"}`。显式整数 `index` 仅作为用户明确指定的映射值支持，不是脚本默认回退。
+
+可选 `outline.json`：
+
+```json
+{
+  "pages": [
+    {
+      "page": 1,
+      "role": "title",
+      "title": "真实标题",
+      "body": ["要点一", "要点二"],
+      "images": [{"path": "figure1.png", "fit": "contain"}],
+      "notes": "真实演讲备注"
+    }
+  ]
+}
+```
+
+图片 `fit` 为 `contain`（完整保留、报告留白）或 `fill`（等比填满、对称裁切）。可用 `box: {"left": 1, "top": 8, "width": 10, "height": 6, "unit": "cm"}` 指定页内位置；未指定时优先使用实际 PICTURE 槽位，槽位不足则在版心网格补 shape。
+
+## 核心流程（按序执行）
+
+1. **读边界**：读 `case.json`/`task.md`，确定源材料、模板路径与 `output_contract`。
+2. **检查依赖**：确认 `python-pptx` 和渲染器是否真实可用；脚本不自动安装。缺少 `python-pptx` 时 Agent 可按环境用 `python -m pip install python-pptx` 安装并重试，安装/网络失败或重试后仍不可用才以依赖原因记 partial；不假写产物。
+3. **读模板结构**：读取 master/layout 的 partname、placeholder 类型和几何、theme 可读的字体与颜色。
+4. **提取内容**：按源页或大纲提取标题、正文、表格文本、图片和备注；不静默丢弃。
+5. **实际适配**：按页面角色选真实 layout，写标题/正文/图片/备注；缺槽位在版心补 shape 并记录。
+6. **版式约束**：固定版心内定位对齐；文本溢出用换行、分页或不损原意的精简，不把字号压到不可读。
+7. **字体颜色**：沿用主题字体色；需要回退时用 `font-discovery` 并记录，不猜主题值。
+8. **图表适配**：contain/fill 均保持宽高比；fill 报告四边 crop，contain 报告留白与偏移。
+9. **批量一致性**：仅在相同 `layout + role` 组内比较页脚/页码/标题位置/字号；空页和缺字段失败。
+10. **重开与渲染验证**：重开 PPTX、检查 zip、逐页核对内容；真实导出 PDF/PNG 后核对页数/数量和可读性。
+11. **最终落盘**：先写 draft，再用 `finalize` 严格核对契约、case_id 与产物；正常路径须完成首次写后重读、写入 `reread_verified=true` 及最终重读。
+
+## 模板套用（母版/版式/占位符继承）
+
+- **读结构**：`slide_masters` → `slide_layouts` → `placeholders`，记录名称与 partname、类型/位置/尺寸。
+- **写入正确版式**：封面、章节、内容、图表页按映射选版式；以 placeholder 类型和几何选槽位，不按固定 idx。
+- **保留主题**：以目标模板为 PPTX 包基底，不重建空白演示文稿；主题字体色未被显式读取时不编造。
+- **缺槽位**：选最接近的已映射版式，可在该页版心内增加文本/图片 shape，并在 `deviations`/`change_log` 说明。
+- **继承可查**：每页由实际 `slide.slide_layout.slide_master` 计算关系；同时比较模板与输出 master/layout/theme 的 SHA-256。XML 可解析时另做规范化 hash；两者都不可比时明确限制，`inheritance_ok` 不得自报 true。
+
+## 版式、字体与图表
+
+- **版心**：新增内容限制在该页安全版心或实际槽位内；多图用统一网格，不覆盖未处理的正文。
+- **字号阶梯**：标题/小节/正文/注释形成一致层级；正文不低于任务可读下限。
+- **字体色**：中英文字体、主题色和强调色按模板；缺失字体回退要记录。
+- **contain**：`min(box_w/img_w, box_h/img_h)`，完整图片居中，`crop_needed=false`，返回 padding/offset。
+- **fill**：`max(...)`，返回原图 left/right/top/bottom 对称裁切比例；非正或非有限尺寸直接报错。
+- **图号**：图注与正文引用一致；源图不可读时标 `unreported`/partial，不用占位图冒充。
+
+## 批量一致性与产物校验
+
+`pages.json` 每页必须有：
+
+```json
+{"page": 2, "layout": "Title and Content", "role": "content", "footer": true,
+ "page_number": true, "title_pos": "left", "title_pt": 28, "body_pt": 18}
+```
+
+同一 layout/role 组的首页是组基线；封面不再作为所有内容页的基线。空数组、缺字段、重复页码、非正字号、非布尔 footer/page_number 都会失败。
+
+`verify-artifacts` 的证据范围：
+
+- PPTX：zip `testzip`、必要 part、python-pptx 重开、实际页数、逐页文本/正文/备注/图片盘点；提供 `--source` 或适配报告时逐项比对，否则明确“内容完整性未证明”。
+- PDF：优先使用已有 pypdf/PyMuPDF/pdfinfo 读取实际页数；都不可用时才尝试未压缩页对象的二进制扫描并标注限制。
+- PNG：检查真实文件、PNG signature/IHDR/IEND 和尺寸，再比较有效 PNG 数与 PPTX 页数。
+- `render_ok` 只由实际导出件可读性及数量核对计算；未提供导出件时为 `null`。
+- `matches_pptx=true` 仅表示 **PDF/PNG 可读且页数/数量匹配**，报告中的 `matches_scope` 不声称逐像素一致。
+- `visual_qc` 在未实际逐页视觉审查时保持 `null` 并给原因；不能由计划、页数一致或文字推理改成 true。
+
+## 输出契约与 finalize
+
+字段以 `case.json` 的 `output_contract` 为准。`finalize` 支持 `required_files`、`required_artifacts`、`artifacts`、`files`、`outputs`、`required_fields`/`required`，以及 deck/export/pptx/pdf 等 path 对象。相对产物路径以最终 `result.json` 所在目录为基准。draft 必须显式给出合法 `status`，不会默认 success。
+
+建议 draft 结构：
+
+```json
+{
+  "case_id": "<与 case.json 完全一致>",
+  "status": "success",
+  "template_map": [{"layout": "Title Slide", "master_partname": "/ppt/slideMasters/slideMaster1.xml"}],
   "deck": {"path": "/app/output/deck.pptx", "slide_count": 10, "editable": true, "inheritance_ok": true},
-  "export": {"path": "/app/output/deck.pdf", "render_ok": true, "matches_pptx": true},
-  "font_color": {"cn_font": "微软雅黑", "en_font": "Arial", "hierarchy": [28, 20, 16, 12]},
-  "figure_adaptation": [{"ref": "图1", "disposition": "scaled", "aspect_ratio_kept": true}],
-  "consistency": {"footer_ok": true, "page_number_ok": true, "title_position_ok": true},
-  "deviations": [{"page": 3, "what": "正文换行", "why": "溢出"}],
-  "evidence_map": [{"page": 1, "source": "图1, p.3", "verified": true}],
+  "export": {"path": "/app/output/deck.pdf", "render_ok": true, "matches_pptx": true, "matches_scope": "page_count"},
+  "verification": {"path": "/app/work/verification.json", "visual_qc": null},
+  "deviations": [{"page": 3, "what": "added_body_textbox", "why": "目标 layout 无正文槽位"}],
   "uncertainty": [], "unreported": [], "conflicts": [], "change_log": []
 }
 ```
 
-- **pptx、导出件、模板继承记录、偏差记录真实存在**于 `/app/output/`。
-- **部分完成也先落盘**，诚实标注，再增量改进（预算 64 请求 / 900 秒 / 16384 tokens）。
+`case_id` 不一致/缺失、契约不可识别、必需字段缺失、产物不存在或为空、draft 声称 success 但明确验证字段为 false，都会强制写成 `partial` 并列出 `status_reason`。正常路径先写结果并完整重读比较，一致后才写入 `finalization.reread_verified=true`，再做一次完整重读比较；不一致会报错并形成带原因的 partial。finalize 本身成功落盘时命令返回 0；完成度只看 JSON 的 `status`。finalize 不代替 `verify-artifacts`，不独立重开或渲染验证 PPTX/PDF/PNG。
 
 ## 异常处理
 
 | 情况 | 处置 |
 |---|---|
-| 模板缺版式/占位符 | 用最接近版式，写 `change_log`，不破坏母版 |
-| 文本框溢出 | 换行/精简（保留术语），不把字号压到不可读 |
-| 字体缺失 | `font-discovery` 定位或回退，记录 `uncertainty` |
-| 图表源失效/不可取数 | 标 `unreported` 或引用原图，不拉伸变形 |
-| 图表拉伸变形 | 等比缩放重做，写 `conflicts` |
-| 只修了部分页 | 批量统一应用，逐页校验 |
-| 导出字体替换/图片丢失 | 记录偏差，修到与 pptx 一致 |
-| PDF 加密/公式为图片 | `unable_to_judge` 或标 `uncertainty`，不猜 |
+| python-pptx 不可用 | 脚本不自动安装；Agent 可按环境执行 `python -m pip install python-pptx` 后重试；安装/网络失败或重试后仍不可用才以依赖原因记 `partial + status_reason`，不生成虚假 PPTX |
+| 渲染器不可用或渲染失败 | `partial + status_reason`；不生成虚假 PDF/PNG |
+| 映射或 layout 不存在 | 适配失败；列出可用 layout，不随便回退到 layout[1] |
+| 模板缺槽位 | 版心内增加 shape，写 deviation；内容不能遗漏 |
+| 图片/备注读写失败 | 验证失败并 partial，不把缺失内容当作完成 |
+| 文本溢出 | 换行、分页或忠实精简；不把字号压到不可读 |
+| PDF/PNG 未生成、不可读、页数不符 | `render_ok=false` 或 null，最终 partial |
+| 未做视觉检查 | `visual_qc=null` + 原因；不声称视觉一致 |
+| 只完成部分页 | partial，报告实际完成页与缺失内容 |
 
 ## 输出前硬门（缺一即 partial）
 
-1. **模板真实套用**：母版/版式/占位符继承关系可查，内容写入正确版式，主题字体色保留。
-2. **版式不崩**：文本框溢出已处理，不靠字号压到不可读，字号间距阶梯一致。
-3. **字体颜色合规**：中英搭配、字号层级、主题色强调色、对比度达标。
-4. **图表不变形**：等比缩放/裁切，坐标轴图例可读，图号与引用一致。
-5. **批量一致**：页脚/页码/标题位置/留白/字号全册统一，不只修封面前三页。
-6. **导出一致**：PDF/PNG 与 pptx 渲染一致，字体替换/图片丢失记录并处理。
-7. **诚实**：字段与 `output_contract` 一致，偏差/失败不静默。
-
-## 自查清单（写 result.json 前逐项核对）
-
-- [ ] 读了 `case.json`、`task.md`、论文、模板，模板母版/版式/占位符结构清楚。
-- [ ] 内容写入正确版式，继承关系可查，主题字体色保留。
-- [ ] 文本框溢出已处理，字号间距阶梯全册一致。
-- [ ] 中英字体搭配、对比度、主题色强调色合规。
-- [ ] 图表等比缩放/裁切，不变形，图号与引用一致。
-- [ ] 页脚/页码/标题位置/留白批量统一，逐页校验。
-- [ ] 导出 PDF/PNG 与 pptx 一致，偏差记录齐全。
-- [ ] `result.json` 含 `case_id`，字段与 `output_contract` 一致，状态诚实。
+1. 模板真实套用，逐页继承与 part 保留由重开/hash 证据支持。
+2. 标题、正文、图片、备注无静默遗漏，新增 shape 均有 deviation。
+3. 文本不溢出、字号可读，字体色与图表处理有依据。
+4. 一致性按 layout/role 分组，无空页/缺字段被放过。
+5. PPTX 重开和 zip 完整性通过；PDF/PNG 来自真实渲染且数量匹配。
+6. `visual_qc`、依赖失败和解析限制诚实标注，计划不等于证据。
+7. `result.json` 仅由 finalize 生成，case_id、状态、契约字段与真实产物一致；success 的正常落盘结果必须有 `finalization.reread_verified=true`。

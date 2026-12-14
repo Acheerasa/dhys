@@ -8,6 +8,15 @@
 - 页标题是主张，不是空泛词；单页要点 ≤ 5，短语不是长句。
 - 内容取舍：只留支撑主线的结果，支撑细节进备注或附录。
 
+无起始 deck 时直接运行真实生成命令：
+
+```bash
+python /skills/weekly-skill/scripts/deckedit.py build --outline /app/work/outline.json --out /app/output/deck.pptx --report /app/work/build.json
+# 可选：--template /input/template.pptx
+```
+
+outline 使用 `pages`；每页支持 `title`、`points` 或 `body`、`notes`、`images`，以及真实 `layout` 名称或零基整数 `layout_index`。图片路径相对 outline；缺图进入 `deviations` 且不得 `ok`。默认布局按真实标题/正文占位符选择并记录依据，不固定索引。build 保存后重开核对内容和图片数，只写 deck/report，不写 `result.json`；之后仍须 snapshot/diff、渲染核验和 finalize。运行时缺依赖可由 Agent 按环境权限执行 `python -m pip install python-pptx` 后重试，脚本不自动安装；本地测试环境未安装该依赖，集成测试会 skip。
+
 ## 2. 内容编辑（压缩/扩写/换受众/换语言）
 
 - 压缩：删重复、合并同类，保留术语与关键数字，不删科学限定语。
@@ -18,17 +27,18 @@
 
 ## 3. 图表插入（重绘 vs 引用）
 
-- 可重绘：数据表/可提取数值的图 → matplotlib 按数据还原，保留编号/单位/图注。
-- 只能引用原图：示意/显微/不可取数 → 引用原图，标注"原图，见论文图N"。
+- 可重绘（`redraw_ready`）：数据表/可提取数值的图 → matplotlib 按数据还原，保留编号/单位/图注。
+- 只能引用原图（`cite_original`）：无可取数且原图资产真实存在 → 引用原图，标注"原图，见论文图N"。
+- 图件记录/原图缺失为 `missing_source`，状态不可识别为 `uncertain`；缺资产不得默认引用，字符串 `"false"` 不得当真。
 - 禁止：占位图、凭空曲线、示意图当数据。
 - 编号一致：图注与图上标注一致。
 
 ## 4. 演示稿迭代（diff 与回退）
 
-- 每轮修改前快照到 `/app/work/versions/`。
-- 改动后逐页 diff：页号、改了什么、为什么。
-- 版本记录写清交付版；改坏从上一版回退。
-- 只在槽位内改，不改坏母版，不牵连后页。
+- 每轮修改前用 `snapshot` 复制真实 PPTX 到 `/app/work/versions/`，manifest 记录 SHA256。
+- 改动后用 `diff-pptx` 比较页面身份、shape 文本/几何、notes、layout/master、图片 hash，输出 JSON 和 MD。
+- 最终快照用 `--delivery` 标交付版；改坏用 `rollback` 从版本目录真实恢复并验 SHA256。
+- 只在 slide-level shape/槽位内改，不等于也不得改 layout/master，不牵连后页。
 
 ## 5. 模板约束与导出渲染
 
@@ -48,3 +58,4 @@
 8. 换受众/换语言时改了结论或术语。
 9. 压缩时删掉科学限定语。
 10. 无逐页 diff 与版本记录，无法复核复跑。
+11. 用推理或计划自报 `render_ok`/`visual_qc`，没有真实 PPTX/PDF/PNG；依赖或渲染失败仍写 success。

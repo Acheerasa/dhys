@@ -24,7 +24,13 @@ description: >-
 
 Harbor 运行时已内置 `scientific-python`（跑 Python，含 NumPy/Matplotlib）。**主路径用 `scientific-python` 执行清洗脚本**；`scripts/*.py` 是**纯标准库**的确定性助手，无第三方依赖，应当总是能运行。
 
-`scripts/*.py` 只是**加速与防错的助手**；**它们失败就跳过，绝不阻塞主任务**——直接用推理按下面的流程逐字段处理并写证据，照样产出完整 `result.json`。
+`scripts/*.py` 是确定性助手。`infer`、`report`、`outliers`、`dedup`、`fix-encoding` 只向 stdout 或显式指定的 `/app/work` 中间文件写诊断，**不会自动创建或覆盖 `/app/output/result.json`**；失败时 CLI 返回非零，不伪写成功状态。最后只能由 `finalize` 校验草稿并写最终 `result.json`：
+
+```bash
+python scripts/clean.py finalize --case /input/case.json --draft /app/work/result_draft.json --output /app/output/result.json
+```
+
+`finalize` 原样复制 `case_id`，草稿必须显式提供合法 `status`：`success`/`partial`/`unable_to_judge`/`refused`；缺失或非法时写 `partial` 与具体 `status_reason`，绝不默认成功。它按可识别的 `output_contract` 检查必填顶层字段、空值与显式声明的必需产物；`uncertainty`/`unreported`/`conflicts`/`change_log`/`warnings`/`limitations` 等诊断字段可用 `[]` 或 `{}` 明确表示无发现，其他核心结果字段仍不得为 `null`、空串、空数组或空对象。其他校验问题会写成 `partial` 和 `status_reason`，未知契约形态记入 `unmapped`/`uncertainty`，写入后重读核验。校验为 `partial` 或其他非成功状态时退出码非零。可识别字段声明为字符串数组，或对象的 `required`/`required_fields`/`fields`（也支持 JSON Schema `properties`）；必需产物用 `required_artifacts`/`artifacts` 路径数组显式声明，相对路径以最终 `result.json` 所在目录解析。其他形态不猜测。
 
 ## 何时使用
 
@@ -46,18 +52,26 @@ Harbor 运行时已内置 `scientific-python`（跑 Python，含 NumPy/Matplotli
 ## 核心流程（按序执行，可回退重跑）
 
 1. **读边界与语义**：读 `/input/case.json` 与 `/input/task.md`，确定数据表路径、字典路径、工作单路径、`output_contract` 字段。**先读字典**，逐字段记录：原始名、含义、单位、类型（数值/文本/日期/分类）、物理上下限、允许的缺失哨兵、QC 规则。
-2. **读工作单**：工作单里写明的步骤**逐条照做、顺序不跳**；工作单没写的，按本 Skill 的五个处理目标补齐，并在 `change_log` 说明"非工作单步骤，为质量补齐"。
+2. **读工作单**：工作单里写明的步骤**逐条照做、顺序不跳**；工作单没写的只能诊断并建议，**不得自动改值、换算、删行或合并**。确实需要附加处理时先取得明确规则依据，再记入 `change_log`。
 3. **原样快照**：先把原始数据表完整复制到 `/app/work/raw_snapshot/`（含原文件名与 SHA256），任何处理都不覆盖原始文件；所有改动只作用于副本。
 4. **结构化读入**：用 `scripts/clean.py infer <数据表> -o /app/work/table.json` 自动检测编码/分隔符，解析成行列结构；脚本失败就用 `scientific-python` 直接读，或手工解析。
 5. **逐字段清洗**：按下面「五类处理规则」逐字段执行，每处改动写进 `change_log`（字段、原值、新值、规则、理由、影响行数）。
-6. **质量报告**：按「数据质量报告」生成字段级问题清单，**逐项数字来自清洗后结果表**（缺失率、异常条数、重复组、转换条数），不一致就重算。
-7. **产出 `result.json`**：写入 `/app/output/result.json`，字段见「输出契约」。清洗后的表另存 `/app/output/cleaned_data.csv`（或按 `output_contract` 要求的格式）。
+6. **质量报告**：按「数据质量报告」生成字段级问题清单，**逐项数字来自清洗日志与清洗后结果表**（缺失率、异常条数、重复组、转换条数），不一致就重算；无法从现有数据计算的项目写 `unreported`，不补造数字。
+7. **草稿与最终落盘**：先把草稿写为 `/app/work/result_draft.json`，再执行上面的精确 `finalize` 命令；这是唯一写 `/app/output/result.json` 的步骤。清洗表另存 `/app/output/cleaned_data.csv`（或按契约要求的格式）。
+
+可用明确规则 JSON 端到端执行（只执行规则中声明的字段转换和去重保留规则）：
+
+```bash
+python scripts/clean.py run /app/work/raw_copy.csv --rules /app/work/cleaning_rules.json --cleaned /app/output/cleaned_data.csv --report /app/work/quality_report.json -o /app/work/run_summary.json
+```
+
+规则示例：`{"field_rules":{"conc":{"source_unit":"g","target_unit":"mg","missing_sentinels":[9999]}},"dedup":{"keys":["sample_id"],"keep":"first"}}`。`target_unit` 是显式换算指令；只有 `source_unit` 而无 `target_unit` 时不会换算。`dedup.keep` 省略时只报告重复、不合并。
 
 ## 五类处理规则（逐字段执行，写依据）
 
 ### 1. 缺失值：先分类，后处置，不插补
 
-- 用字典区分哨兵值：空串、纯空格、`-999`/`-9999`、`NA`/`N/A`/`NaN`/`null`/`None`、`-`、`.`、`<LOD`/`未检出`/`低于检出限` 等。
+- 用字典逐字段区分哨兵值：空串、纯空格、`NA`/`N/A`/`NaN`/`null`/`None`、`-`、`.` 等可作为通用文本缺失；`-999`/`-9999`/`9999` 等**数字只有字典明确声明时才是该字段的缺失哨兵**，否则按真实数值处理。`<LOD`/`未检出`/`低于检出限` 是 censored；`未检测`/`未报告` 是 not_measured，二者均不与普通 missing 混计。
 - 分类：
   - **真值 0**：数值 0 或字符串 "0"/"0.0"，不是缺失，保留。
   - **低于检出限（<LOD）**：`<LOD`、`<0.01` 等带 `<` 的边界表达，保留原始表达并加 `status=<LOD`，不改成 0、不改成 LOD 的一半。
@@ -74,14 +88,14 @@ Harbor 运行时已内置 `scientific-python`（跑 Python，含 NumPy/Matplotli
 
 ### 3. 重复记录：先主键，后近似归一
 
-- 主键：从字典/工作单确定真实主键（样品编号、时间戳、受试者 ID、批次、测量指标等）；整行完全相同的为主键重复。
-- 近似重复：对主键做归一化（去首尾空格、统一大小写、全半角、单位写法），相同者合并；不同主键但内容一致的，标 `duplicate=approximate` 并说明，不擅自合并。
-- 保留哪一条：优先保留字段更完整、来源更新、时间更晚的一条，写明依据；被合并的记录保留在 `change_log`，不静默丢弃。
+- 主键：从字典/工作单确定真实主键；所有指定键列必须实际存在，否则命令失败。任一主键值为空的记录不自动合并，保留并记录其重复状态无法判定。
+- 近似重复：只对主键做去首尾空格、统一大小写、全半角的确定性归一并报告分组；不同主键但内容一致的，标 `duplicate=approximate` 并说明，不擅自合并。
+- 保留哪一条：必须由工作单或显式 `--keep first|last|most_complete` 决定；未给保留规则时 `dedup` 默认 `report_only`，一行不删。合并日志记录源 CSV 行号（表头为第 1 行）、原始行索引、保留行和规则。
 
 ### 4. 格式与单位转换：无损、可逆、留映射
 
 - 编码：乱码按"常见 GBK/UTF-8/Latin-1 混淆"修复（如 `Âµg`→`μg`），用 `scripts/clean.py fix-encoding`；修不了的保留原文并标 `uncertainty`。
-- 数值解析：去掉千分位逗号、处理科学计数法（`1.2e-3`）、`1,234.5`、前后空格、`%`/`‰` 等；解析失败标 `parse_error`，不猜值。
+- 数值解析：处理合法千分位、科学计数法、括号负数与前后空格；解析结果同时保留 `raw_unit`、`status`、`parse_error` 和原值。`12%` 解析为原始尺度数值 12、单位 `%`，不会静默变为 0.12；`2.3 mg/L` 保留 `mg/L`。换算只能由明确目标单位与映射执行，失败标 `parse_error`，不猜值。
 - 日期/时区：统一为 ISO 8601 + 时区；转换留映射，不把日期静默转成文本。
 - 单位换算：按字典的逐指标单位规则换算（如 mg/L↔μg/mL 因子 1、g↔mg 因子 1000），换算记录进入 `conversion_log`（字段、原值、原单位、新值、新单位、因子）；**不静默丢精度**，保留足够有效位。
 - 有效位：记录原始有效位，四舍五入只做显示层，中间计算用全精度。
@@ -94,7 +108,7 @@ Harbor 运行时已内置 `scientific-python`（跑 Python，含 NumPy/Matplotli
 |---|---|---|---|---|---|---|---|
 | … | … | … | … | … | … | … | … |
 
-**关键**：报告里的每一个数字都要能从清洗后结果表重新算出来；对不上就是失分。报告还要给"原始行数 → 清洗后行数"的总账与每条差异原因。
+**关键**：缺失/异常从清洗后结果表重算，重复/转换/动作从结构化日志重算；对不上就修正。每字段补 `duplicate_groups`、`conversions`、`action`、`affected_rows`，总账固定为 `raw/cleaned/dropped/merged`，满足 `raw = cleaned + dropped + merged`。没有原始行数或日志时相应项写 `unreported`，不把未知当 0。
 
 ## 输出契约（result.json）
 
@@ -140,13 +154,13 @@ Harbor 运行时已内置 `scientific-python`（跑 Python，含 NumPy/Matplotli
 | 分隔符/表结构不明 | 读入失败 | `clean.py infer` 自动探测；失败则手工按行解析 |
 | 空表 / 全列缺失 | 行数为 0 或某列全空 | `status=unable_to_judge` 或标 `partial`，说明原因，不编数据 |
 | 单位不明/冲突 | 字典无单位或多处单位不一致 | 标 `uncertainty`，不擅自换算 |
-| 主键缺失 | 字典没给主键 | 只能做"整行完全一致"去重，近似去重标 `uncertainty` |
+| 主键缺失 | 字典没给主键或键值为空 | 只报告整行/键重复与不确定性；无显式保留规则不合并，缺键行绝不自动合并 |
 | 文件损坏/权限不足 | 读入报错 | `status=refused`，说明缺什么，不猜 |
 | 脚本失败 | `clean.py` 报错 | 跳过脚本，用推理直接完成主任务，标 `uncertainty` 说明 |
 
 ## 输出前硬门（写完 result.json 必查，缺一即 partial）
 
-1. **逐字段填满**：`output_contract` 的每个字段都有值，或明确写 `missing`/`not_reported`/`unable`；任何留空 = 失分。
+1. **逐字段核验**：`output_contract` 的必填顶层字段不得缺失；`uncertainty`/`unreported`/`conflicts`/`change_log`/`warnings`/`limitations` 等诊断字段可用 `[]` 或 `{}` 表示无发现，其他核心结果字段不得为 `null`、空串、空数组或空对象。确实无法提供时保留 `partial` 与原因，不能用占位符冒充成功。
 2. **逐条作答**：工作单里的每个步骤都执行并有对应结果；字典里每个字段都有处理动作或"无需处理"的说明。
 3. **逐条证据**：每条规则、每个改动都有 `evidence`（字典/工作单出处）；无依据的改动撤销。
 4. **不插补不推断**：缺失/无效源值没有被悄悄填数；没有对总体做统计推断。

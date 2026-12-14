@@ -20,13 +20,13 @@
 
 ## 2. 常见缺失哨兵值
 
-`空串 / 纯空格 / -999 / -9999 / 9999 / NA / N/A / NaN / null / None / nil / - / . / <LOD / 未检出 / 未检测 / 低于检出限 / n.d. / nd / nq / 无`
+通用文本缺失：`空串 / 纯空格 / NA / N/A / NaN / null / None / nil / - / . / n.d. / nd / nq`。`-999 / -9999 / 9999` 不是全局缺失值，只有字段字典的 `missing_sentinels` 明确列出时才按缺失处理。`<LOD / 未检出 / 低于检出限` 为 censored；`未检测 / 未报告` 为 not_measured。
 
 处置原则：**先分类、后标注、不插补**。
 
 - 真值 0：`0` / `0.0` → 保留，不是缺失。
 - `<LOD`：保留原始边界表达，标 `status=<LOD`，不改成 0、不改成 LOD 的一半。
-- 未检测/未报告：标 `missing=not_measured`。
+- 未检测/未报告：标 `status=not_measured`、`missing=true`、`censored=false`，与 <LOD 分开统计。
 - 录入缺失：标 `missing=true`。
 
 ## 3. 常见无损单位换算因子（换算必须留映射，不静默丢精度）
@@ -57,10 +57,15 @@
 | 千分位逗号 | `1,234.5` | 去逗号后解析 |
 | 科学计数法 | `1.2e-3` | 解析为 0.0012 |
 | 括号负号 | `(12.3)` | 解析为 -12.3 |
-| 百分号 | `12.3%` | 解析为 0.123（留 % 映射） |
+| 百分号 | `12.3%` | 原始解析为数值 12.3、`raw_unit=%`；只有显式目标为 fraction 时才乘 0.01 |
 | 数值混单位文本 | `2.3 mg/L` | 拆数值与单位，分别记录 |
 | 错误分隔符 | 制表符写成逗号 | `clean.py infer` 自动探测 |
 
 ## 5. 质量报告字段级清单（数字必须与结果表一致）
 
-每个字段至少报告：缺失数、缺失率、异常数（物理/分布）、重复组、转换条数、处理动作、影响行数；并给"原始行数 → 清洗后行数"总账。
+每个字段至少报告：缺失数、缺失率、censored 数、异常数（物理/分布）、重复组、转换条数、处理动作、影响行号；并给 `raw/cleaned/dropped/merged` 总账，满足 `raw = cleaned + dropped + merged`。无原始表或日志可算的项写 `unreported`。
+
+## 6. 去重与最终写入门
+
+- 所有键列必须存在；任一键缺失的记录不自动合并。未显式给 `keep=first/last/most_complete` 时只报告重复组，保留规则不能靠默认猜测。
+- 普通诊断命令只写 `/app/work` 中间产物；最终命令固定为 `python scripts/clean.py finalize --case /input/case.json --draft /app/work/result_draft.json --output /app/output/result.json`。草稿必须显式提供合法 `status`（`success`/`partial`/`unable_to_judge`/`refused`）；缺失或非法时为 `partial` 并写具体 `status_reason`，不能默认 `success`。缺必填字段、核心结果空值或必需产物时也为 `partial`，未知契约记 `unmapped`。`uncertainty`/`unreported`/`conflicts`/`change_log`/`warnings`/`limitations` 等诊断字段允许用 `[]` 或 `{}` 表示无发现，其他核心结果字段不得为 `null`、空串、空数组或空对象。

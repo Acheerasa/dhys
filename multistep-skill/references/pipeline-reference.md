@@ -1,56 +1,67 @@
-# 多步骤分析参考资源（可复用）
+# 多步骤分析参考资源
 
-`multistep-data-analysis` Skill 的稳定参考：字段对齐、清洗行数影响、报告模板、证据链规范、失败回退。Agent 编排流水线时直接套用。
+本参考描述 `scripts/pipeline.py` 的最小真实 run/resume 能力，不把未实现功能当已完成。
 
-## 1. 字段对齐（S1）
+## 1. 五阶段与产物
 
-- 逐字段产出映射：`原始名 → 规范名/语义/类型/单位/分类水平`。
-- 类型推断：数值可解析 → numeric；有限唯一值 → categorical；日期格式 → datetime；其余 → text。
-- 常见故障：字段名不一致（大小写/缩写/别名）、类型混淆（数值存成文本）、单位量纲差异（μg vs mg）、跨表主键对不齐。
-- 不猜测：类型/单位不明标 `uncertainty`，查字典后再定。
+| 阶段 | 主要产物 | 当前行为 |
+|---|---|---|
+| import | raw_snapshot、aligned.json、field_map.json | CSV/TSV/JSON，原样快照，类型/缺失/唯一值 |
+| clean | clean.json、cleaning.json | 标缺失和重复但保留行，不插补/去重/剔异常 |
+| stats | stats.json | 描述统计、成对 complete-case Pearson r |
+| visualize | PNG、PDF、绘图源码、figure_spec、图注、调用记录 | 按字段类型选一张真实图 |
+| report | report.md | 从中间 JSON 生成，无占位符残留 |
+| 最后 finalize | result.json | 合同、case_id、产物、图、报告、五阶段校验并写后重读 |
 
-## 2. 清洗与行数影响（S2）
+run/resume 不支持数据库 runner、多表 join、领域清洗或自动推断统计。独立 read-data 的简单 SQLite 查询不扩展 runner 能力边界。
 
-- 缺失值：区分哨兵（空/NA/-999/<LOD/未检出）；**只标注或写删除依据，不均值填充、不整行删除不说**。
-- 异常值：物理上下限 + 分布诊断（如 3σ / IQR）；剔除写理由。
-- 重复：主键 + 近似归一去重，保留依据。
-- **每步记录 `rows_before` / `rows_after` / `rule` / `reason`**，产出影响日志；换同结构数据可照规则重跑。
+## 2. 字段与清洗
 
-## 3. 统计与假设（S3，要点）
+- 数值可解析→numeric；日期格式→datetime；有限唯一值→categorical；其余→text。单位未知必须查字典。
+- 只识别明确文本缺失 token；`-999` 等数值不能脱离字典自动视为缺失。
+- 每步写 `rows_before/rows_after/rows_removed/rule/reason`。默认保留重复和所有观测，前后行数一致。
+- 空表、重复表头、不等长 JSON 列直接失败，不猜修复。
 
-- 假设先行：Shapiro-Wilk 正态性（3≤n<5000）+ Levene 方差齐性。
-- 方法匹配：两组 t/Welch/Mann-Whitney，配对 t/Wilcoxon，多组 ANOVA/Kruskal-Wallis，分类卡方/Fisher，相关 Pearson/Spearman。
-- 效应量 + CI：Cohen's d / Hedges' g / η² / Cramér's V，附阈值（d 0.2/0.5/0.8；η² 0.01/0.06/0.14；V 0.1/0.3/0.5）。
-- 多重比较：Tukey HSD / Holm / Bonferroni。
+## 3. 统计口径
 
-## 4. 可视化（S4，要点）
+- 描述统计：n、missing、mean、sample SD、min/q1/median/q3/max；n<2 的 SD=null。
+- Pearson r：每对字段使用两列共同非缺失行，写 `complete_case_n`；零方差或 n<2 返回 null + 原因。
+- 不自动做 Shapiro/Levene/t/ANOVA/非参数检验，不自动给 p、效应量、CI 或因果结论。需要推断统计时另行明确设计和假设并真实实现。
 
-- 选型有据 + 写不推荐原因；连续量比较基线从 0 起；不用面积/角度编码数值；对数轴必标注。
-- 误差线写清 SD/SEM/CI + 样本量；显著性标方法 + 校正。
-- Okabe-Ito 色盲安全配色 + 灰度检查；矢量 PDF（字体嵌入）+ PNG 300dpi，栏宽匹配（单栏 3.5in / 双栏 7in）。
+## 4. 可视化选择
 
-## 5. 报告与数字回填（S5）
+- ≥2 数值列：前两列散点，pairwise complete-case。
+- 1 数值列 + 分类列：箱线，最多 12 类。
+- 仅数值：首列直方图。
+- 仅分类：首列计数条图，最多 30 类，零基线。
+- 不自动拟合、误差线或显著性。PNG 从 IHDR/pHYs 实测 dims/DPI；PDF 检查文件头/EOF；保存实际源码与调用命令。
 
-- 正文、表格、图**同源**，数字从 `stats.json` 用占位符回填（如 `{{p_value}}`、`{{effect_size}}`），不手敲。
-- 报告含：数据口径、清洗规则与影响、统计结论（p+效应量+CI）、图件引用、剩余不确定性、版本与口径说明。
-- 可更新：改中间 JSON → 报告同步更新。
+## 5. 检查点与 resume
 
-## 6. 证据链与失败回退
+每阶段记录 `status`、输入/输出绝对路径、SHA256、bytes、数据行数，以及阶段 `n_rows/rows_before/rows_after`。manifest 另记录 running/success/failed。
 
-- `checkpoints.json`：每段输入/输出/规则/行数变化/版本。
-- `logs/`：命令、脚本、随机种子、依赖版本。
-- `raw_snapshot/`：原始数据快照。
-- 失败从最近检查点续跑，不从头重做。
+resume 仅在以下全部成立时跳过：
 
-## 7. 常见失败（必须避免）
+1. 检查点 `status=complete`。
+2. 本次输入路径和hash与检查点一致（case、数据、上游产物、当前源码等）。
+3. 所有声明输出仍存在、非空且重算hash一致。
 
-1. 任务边界不清，不知道读到哪张表、算到哪一列。
-2. 输入输出不固定，换同结构数据跑不动。
-3. 只剩结论和截图，过程不可复核。
-4. 清洗掉多少行、按什么规则说不清。
-5. 缺失值当 0、整行删除不说。
-6. 三组套 t 检验、非正态小样本套参数法、只报 p 不报效应量。
-7. 图上数值与源数据不一致。
-8. 报告数字手敲、与表格/图不同源。
-9. 失败只能从头再来（无检查点）。
-10. 无随机种子/版本记录，换机器重跑结果不同。
+否则重跑该阶段；后续阶段根据新输入hash独立判断。失败写 failed 并停止，不沿用旧 success。
+
+## 6. 报告回填
+
+`report` 必须显式给 `--template --data --out`。精确 dotted key 优先，唯一 leaf 可简写。以下均 `filled:false/status:partial` 并非零退出：
+
+- key 未解析；
+- leaf 有多个候选，存在歧义；
+- 未闭合或替换后仍残留 `{{...}}`。
+
+输出保留可见问题，方便修复；绝不以 `filled:true` 隐藏残留。
+
+## 7. finalize 硬门
+
+- case_id 非空、草稿同值同 JSON 类型；显式状态，非 success 有 status_reason。
+- 可识别 output_contract 必填字段和类型通过。
+- 所有引用产物存在非空，图形声明与真实 PNG/PDF 一致。
+- success 必须有真实图、无占位符的报告和五个 complete 阶段。
+- 失败一律 partial + 具体原因；只有 finalize 写 result.json，写后重读验证。

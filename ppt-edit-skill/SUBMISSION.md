@@ -2,24 +2,21 @@
 
 ## 好任务
 
-科研人员每隔一段时间就要把同一份研究材料"翻译"成幻灯片：组会汇报、开题中期、答辩、项目评审、基金申请。难点不在把段落复制进页面，而在取舍与重排——哪些结果值得单独占一页、方法压到几条、图 3 和图 4 谁先出现、一页几个要点听众才跟得上。现有 Agent 的失败相当集中：段落整段塞进文本框；关键数字抄错或按印象取整、图注与图上标注对不上；放占位图或凭空生成曲线；模板字体配色页脚被覆盖；改一页改坏母版和后面所有页；导出 PDF 后字体替换、文字溢出、图片裁掉；多轮迭代后回不到上一版、说不清哪版是交付版。
-
-本作品面向"学术 PPT 生成与编辑"：页面生成（页序与叙事角色）、内容编辑（压缩/扩写/换受众/换语言）、图表插入（重绘 vs 引用）、演示稿迭代（diff 与回退）、模板约束与导出渲染。不负责：论文精读与文献综述、科研绘图算法、学术写作润色、PPT 软件开发。
+学术 PPT 生成与编辑不仅要组织论文主线，还必须交付可打开、可编辑、可回退的真实文件。关键数字、图号、单位、结论和限定语不得因压缩、换受众或换语言而改变；图件只能按真实数据重绘或引用真实原图；每次修改需要语义 diff 和可验证的版本快照。
 
 ## 好作品
 
 **Skill：`academic-ppt-generate-edit`**
 
-- **入口与分工**：`SKILL.md`（主流程 + 五方向规则 + 硬门）+ `scripts/deckedit.py`（`validate` 大纲校验、`evidence` 证据映射核对、`figure-plan` 图表重绘/引用规划、`diff` 逐页差异、`version-log` 版本记录）+ `references/deck-edit-reference.md`。
-- **关键流程**：读边界 → 提取主线 → 页序规划（叙事角色）→ 图表插入规划（重绘/引用）→ 按模板生成 → 编辑迭代（逐页 diff + 版本记录 + 回退）→ 渲染检查 → result.json。
-- **方法学保证**：页级主张 + 叙事角色；压缩/扩写/换受众/换语言不改结论、不删限定语、术语符号一致；图表重绘 vs 引用判定（有数据重绘、无数据引用原图）；逐页 diff + 版本记录可回退；模板占位符合规、母版不破坏、导出不崩版。
-- **脚本**：`deckedit.py` 的 `validate` 校验大纲与叙事角色、`figure-plan` 按 has_data 判定 redraw/cite、`diff` 报告逐页 added/removed/changed、`version-log` 追加版本与回退记录。纯标准库。
-- **可复用**：换论文/模板只需更新大纲、图表清单与版本记录，规则与脚本不变。
+- 无起始 deck 时，`build --outline ... --out ... [--template ...]` 用 `python-pptx` 生成真实 PPTX，写入标题、正文、图片和 notes，选择真实布局，保存后重开核对内容。
+- 有起始 deck 时，`inspect-pptx` 提取稳定页面/shape 身份，`apply` 按旧文本前置条件执行 `set_text/set_notes`，整批校验后保存并检查非目标页。
+- `figure-plan` 区分 `redraw_ready/cite_original/missing_source/uncertain`；缺资产不默认引用，字符串 `"false"` 不按真值处理。
+- `snapshot/diff-pptx/rollback` 对真实 PPTX 记录版本、比较页面身份/文本/几何/notes/layout/master/图片 hash，并以 SHA256 验证回退。
+- `verify-artifacts` 重开 PPTX、检查 ZIP、PDF 页数和逐页 PNG；结构核验不替代逐页视觉 QC。
+- 普通命令均不写最终 `result.json`；只有 `finalize` 核验契约、真实 PPTX、声明的导出件和独立验证结果后收束。
 
 ## 好效果
 
-- **结构校验**：用自备大纲实测——`validate` 正确识别 background/result/conclusion 叙事角色；`figure-plan` 正确把可提取数值的"图1"判定为 redraw、无数据的"图2"为 cite；`diff` 正确报告 +1 页/-1 页/改 1 页（标题+要点）；`version-log` 正确追加 v2 改动与回退到 v1。
-- **对比基础 Agent**：基础 Agent 常整段塞文本、数字取整、放占位图、改一页破坏母版、无法回退。本 Skill 强制"叙事角色→图表重绘/引用判定→逐页 diff→版本回退→模板合规→渲染检查"，保证可编辑、可迭代、可复核。
-- **限制**：PPTX 生成依赖 python-pptx（运行时 pip 安装）；图片为位图无法取数时引用原图标 `uncertainty`，不重绘猜数。
+本地回归测试共 18 项：16 项通过，2 项真实 PPTX 集成测试因当前环境未安装 `python-pptx` 而跳过。已验证大纲与图件状态、真实字节快照/回退、语义 diff、标准库 ZIP/XML 产物核验、严格 finalize，以及 build 的缺依赖失败和禁止覆盖 `result.json`。`build/apply` 的真实 PPTX 行为仍需在运行时安装或已有 `python-pptx` 后执行集成验证。
 
-（本说明为提交材料，非正式案例结果；正式案例由平台固定运行。）
+本说明只记录本地验证，不代表平台固定案例成绩。

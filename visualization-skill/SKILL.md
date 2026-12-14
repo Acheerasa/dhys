@@ -1,182 +1,158 @@
 ---
 name: scientific-data-visualization
 description: >-
-  把科研数据做成可投稿、可复核的图件：先读数据字典与字段口径，按数据类型
-  （连续/分类/时间序列/多变量/分组）与分析目的（分布/比较/相关/趋势/构成）选择图型，
-  决定编码映射与配色，补上坐标轴标目/单位/图例/误差线定义/显著性标记/图注，
-  做色盲友好与灰度可辨检查，最后按目标期刊或报告要求导出矢量与 300dpi 位图。
-  当任务需要科研数据可视化、绘图、图表选择、统计标注或发表级导出时使用。
+  把科研数据做成可投稿、可复核的图件：读取 CSV/JSON/SQLite 与数据字典，按数据类型和目的选图，
+  真实执行 Matplotlib，保存绘图代码/数据快照/图注，实测 PNG 尺寸和 DPI，校验灰度与产物引用，
+  最后显式 finalize result.json。适用于科研可视化、图表选择、误差线和发表级导出。
 ---
 
 # 科研数据可视化（scientific-data-visualization）
 
-把科研数据做成**数字正确、元素齐全、可复核、可直接投稿**的图件。判断做没做对，不看生成了多少张图，而看三件事：
+交付标准不是“有一段绘图建议”，而是：**图上元素来自真实数据、PNG/PDF 真实可打开、执行可重跑、声明与文件实测一致**。误差线和显著性只在实际绘制时要求定义；不为散点图或直方图补造统计标注。
 
-- **图上每个视觉元素是否与源数据一一对应**（数值、坐标轴类型与刻度、单位、图例与系列对应、误差线含义、显著性标记、色标范围）。
-- **交付的图能否不经二次修补直接进投稿或正式报告**（含坐标轴标目与刻度、单位、图例、误差线与显著性标记、色标范围、图注、面板编号、比例尺、导出格式与分辨率）。
-- **从数据到成图的过程能否被他人按记录重跑、逐元素核对**（绘图代码 + 数据快照 + 口径记录）。
+## 主路径：真实执行，最后 finalize
 
-## 运行时工具优先（主路径，必读）
+脚本安装路径：`/skills/weekly-skill/scripts/plot.py`。普通子命令只完成各自工作，**不会自动创建或覆盖 `/app/output/result.json`**。
 
-Harbor 运行时已内置 `scientific-python`（Python + NumPy + Matplotlib）。**主路径在 Bash 里用 `python` 或 `python3` 实际执行绘图代码**（哪个可用用哪个；都不行再用可用的 Python 工具）。
+### 1. 图表推荐（不绘图）
 
-**脚本位置**：本 Skill 安装到 `/skills/weekly-skill/`，绘图助手绝对路径：
-
+```bash
+python /skills/weekly-skill/scripts/plot.py chart \
+  --purpose correlation --structure two_continuous
 ```
-/skills/weekly-skill/scripts/plot.py
-```
+
+### 2. 实际绘图（CSV/JSON/SQLite）
 
 ```bash
 cd /app/work
-python /skills/weekly-skill/scripts/plot.py chart --data <数据.json> --type <图型> --out /app/output/fig.png
-# 或用 plot.py 的 palette/grayscale/errorbar/setup 子命令做配色、灰度、误差线、字体配置
+python /skills/weekly-skill/scripts/plot.py chart \
+  --case /input/case.json \
+  --data /input/data.csv --type scatter \
+  --x x --y y --group group \
+  --out /app/output/fig.png --pdf /app/output/fig.pdf \
+  --draft /app/work/result_draft.json
+
+# finalize 必须在所有绘图、回退和检查完成后最后执行；它是唯一写 result.json 的命令。
+python /skills/weekly-skill/scripts/plot.py finalize \
+  --case /input/case.json \
+  --draft /app/work/result_draft.json \
+  --output /app/output/result.json
 ```
 
-**必须实际执行脚本生成图**（`/app/output/` 下要有可打开的 PNG/PDF），不能用文字描述替代；中文字体缺失时用 `font-discovery` 定位可用中文字体。
+实际模式支持 `histogram | boxplot | bar | line | scatter | heatmap`：
 
-绘图脚本是**确定性助手**；它失败就跳过，不阻塞主任务——用推理按下面的规则完成并写证据，照样产出完整 `result.json`。**但图必须真实生成**，脚本跑不通时用内联 matplotlib 代码在 Bash 里绘图并落盘，仍要写完整 `result.json`。
+- `histogram`：数值 `--x`，可 `--group`。
+- `boxplot`：分类 `--x`、数值 `--y`，可 `--group`。
+- `bar`：分类 `--x`、数值 `--y`，按类/组画均值；可选 `--errorbar sd|sem|ci95`，不自动添加误差线。
+- `line|scatter`：数值 `--x --y`，可 `--group`；折线按 x 排序，散点不自动拟合或检验。
+- `heatmap`：`--x col1,col2[,col3...]`，计算**所有选中变量共同 complete-case** 的 Pearson 相关矩阵，不自动给 p 值。
+- SQLite 用 `--table table_name` 或只读 `--query 'SELECT ...'`；只有一张用户表时可省略 `--table`。
 
-## 何时使用
+每次实际绘图还保存：`*_plot.py`（本次执行的脚本副本）、原始数据快照、`*_plot_data.json`（实际进入图形的 complete-case 数据）、`*_invocation.json`（解释器/参数/版本）和 `*_caption.md`。`--dpi` 默认 300；`figures` 中记录从文件读取的 `dims/width_px/height_px/dpi/sha256/bytes`，不是只记录计划值。
 
-- 任务要求科研数据可视化、绘图、图表选择、统计标注或发表级导出。
-- 输入有 `/input/case.json`、`/input/task.md`，材料含数据表或 SQLite 数据库、数据字典。
+若脚本失败，不能假装出图或直接写 success。可用内联 Matplotlib 完成同等真实产物和证据，再把诚实草稿交给 finalize；无法出图则草稿必须 `partial` 或有依据的 `unable_to_judge`。
 
-## 输入约定（Harbor runtime）
+## 输入与语义
 
-- `/input/case.json`：`case_id`、材料路径、任务要求、`output_contract`。
-- `/input/task.md`：任务说明。
-- 材料：数据表（CSV/JSON）或 SQLite 数据库、数据字典（字段 → 语义、类型、单位、分类水平）。
-- 工作目录 `/app/work`，最终产物写入 `/app/output/`（图 PNG/PDF、绘图代码、`result.json`）。
+- 先读 `/input/case.json`、`/input/task.md`、数据字典和真实数据，不根据领域标签猜单位或含义。
+- `/app/work` 存中间草稿；最终图、代码和报告存 `/app/output`。
+- JSON 可为行对象数组、`{"records":[...]}` 或等长列数组；CSV 必须有唯一表头。
+- 绘图仅对当前图形所需字段做 complete-case；记录源行数、实际绘制行数与排除数，不全表静默删行、不插补。
 
-**先读 `case.json`、`task.md`、数据字典，再动数据。** 实际输入文件与字典是唯一事实依据；不依据错误的领域标签补造数据。
+## 核心流程（按序）
 
-## 核心流程（按序执行，可回退重跑）
+1. **边界与字段**：读 case/task/字典，记录字段语义、类型、单位和 `output_contract`。
+2. **读取与快照**：记录来源、行列数；原始数据复制快照，处理副本。
+3. **数据口径**：标注缺失、异常、重复；任何剔除都写规则与行数影响。
+4. **目的与选型**：依据分布/比较/趋势/相关/构成和变量类型选图，写推荐理由及常见不推荐图型。
+5. **编码**：位置/长度给关键量，颜色给少量类别，形状/线型/填充纹理由灰度检查决定；不用面积或角度编码数值。
+6. **统计标注**：只有实际画误差线才定义 SD/SEM/95% CI 和 n；只有实际画显著性才写检验与多重校正。
+7. **真实绘制**：执行脚本并保存代码、快照、图注和调用参数。
+8. **可读性**：色盲安全配色，做灰度碰撞检查；必要时实际添加冗余编码。
+9. **导出与实测**：PNG + PDF，重读 PNG/PDF，记录实际像素尺寸、DPI、字节数和 SHA256。
+10. **草稿与一致性**：逐元素核对图上数值与源数据，生成 `result_draft.json`；状态不默认 success。
+11. **最后 finalize**：严格核对 case_id、可识别合同必填字段、引用产物、图形声明和灰度状态，写后重读。
 
-1. **读边界与语义**：读 `case.json`/`task.md`，确定数据路径、字典路径、`output_contract`；逐字段记录语义、类型、单位、分类水平。
-2. **读数据**：SQLite 用 `sqlite3` 查询，CSV/JSON 直接读；记录来源、行数列数、字段类型（数值被存成文本先修）。
-3. **原样快照**：原始数据复制到 `/app/work/raw_snapshot/`，处理只作用于副本。
-4. **数据口径（不静默）**：缺失/异常/重复只标注或写明删除依据；分组类别数、每类样本量、连续变量分布先看清楚。
-5. **判定数据类型与目的**：数值变量是连续还是离散、有无时间/顺序、是单变量还是多变量；目的是分布/比较/相关/趋势/构成中的哪一种。
-6. **选图型**：按「图表选择表」选推荐图型并写理由；同时写明**为什么不选**某些常见图型（见「不推荐的图型」）。
-7. **编码映射**：位置/长度给最重要的变量；颜色给类别、形状给少量分组、分面给多面板；避免用面积或角度编码数值；类别过多、量纲差异大、双轴、对数变换按规则处理。
-8. **统计与标注**：误差线必须写明是 **SD / SEM / 95% CI** 中的哪一种并给口径；显著性标记写检验方法与校正；图注写样本量、单位、统计方法。
-9. **可读性**：配色用色盲安全 + 灰度可辨；字号/留白/网格线按单栏宽度校验；面板编号与顺序一致。
-10. **发表级导出**：矢量 PDF + 300 dpi PNG 同时出；字体嵌入；画布尺寸匹配栏宽；线宽与最小字号不超标。
-11. **一致性校验 + 出结果**：逐元素核对"图上的数 == 源数据的数"，写 `/app/output/result.json`。
-
-## 图表选择表（选错即失分）
+## 图表选择
 
 | 目的 | 变量结构 | 推荐 | 不推荐及原因 |
 |---|---|---|---|
-| 分布 | 单连续 | 直方图 / 密度图 / 箱线图 | 饼图（无连续信息）、条形图（丢分布形状） |
-| 比较 | 分类×连续 | 箱线图 / 小提琴图 / 点条图（误差线） | 饼图（分类比较应看位置，不看角度/面积） |
-| 比较 | 少量组均值 | 柱状图 + 误差线（基线从 0 起） | 截断基线的柱状图（夸大差异） |
-| 趋势 | 时间序列 | 折线图 | 并列柱（时间应看序列走向，不看柱） |
-| 相关 | 两连续 | 散点图（可加拟合线） | 折线图（除非有序） |
-| 相关 | 多连续 | 散点矩阵 / 相关热图 | 强行塞进单图 |
-| 构成 | 占整体比例 | 堆叠条形（少量类）/ 100% 堆叠 | 饼图（多类难比较角度） |
-| 多变量 | 连续×连续×类别 | 分面散点 / 分组着色散点 | 一张图硬塞过多系列 |
+| 分布 | 单连续 | 直方图 / 密度 / 箱线 | 饼图无连续信息；条形图丢分布形状 |
+| 比较 | 分类×连续 | 箱线 / 小提琴 / 点图；按需误差线 | 饼图角度比较不可靠 |
+| 比较 | 少量组均值 | 柱状图，基线为 0；可选误差线 | 截断长度编码夸大差异 |
+| 趋势 | 有序时间序列 | 折线 | 无序类别不应连线 |
+| 相关 | 两连续 | 散点；有依据才拟合 | 无序点强制连线 |
+| 相关 | 多连续 | 散点矩阵 / 相关热图 | 单图堆叠过多系列 |
+| 构成 | 占整体比例 | 少量类堆叠条 / 100% 堆叠 | 多类饼图难比较 |
+| 多变量 | 连续×连续×类别 | 分面或分组散点 | 单图过多编码 |
 
-**基线原则**：连续量的比较图（柱、条）Y 轴基线必须从 0 起；若需展示差异细节，改用误差线或点图，不截断基线。
+**零基线只强制用于长度编码的柱/条图。** 散点、折线、箱线、直方图、热图不机械设零基线；需要看组均值细节时可用点图或箱线，而不是截断柱图。
 
-## 编码映射规则
+## 误差线、CI 与显著性
 
-- **位置/长度**：编码最需要精确比较的变量（连续量、组均值）。
-- **颜色**：编码类别变量；类别 ≤7 用色盲安全配色，>7 改用分面或分块。
-- **形状**：仅用于补充第二分类维度（黑白打印可辨），不单独编码连续量。
-- **面积/角度**：**不用于编码数值**（面积/角度感知有系统性偏差，夸大差异）。
-- **对数变换**：数据跨数量级时用，但**必须明确标注**对数刻度，不把对数轴当线性轴读。
-- **双轴**：仅在两组量纲不同且确有对应关系时用，标注两条轴的归属与单位；能不双轴就不双轴。
+- SD 描述离散程度，SEM = SD/√n，均值双侧 95% CI 半宽 = `t(0.975, df=n-1) * SD/√n`。
+- t 临界值优先 `scipy.stats.t.ppf`；无 SciPy 时用正则化不完全 beta 的 CDF 反函数加二分求根。**不得把未知/未查表 df 一律替换成 1.96**；两者都失败时返回 `status=unavailable`、`value=null`，请求误差线的绘图失败并标 partial。
+- 误差线不是默认装饰：仅 `--errorbar` 且当前聚合柱图支持时绘制。n<2 或临界值不可用时不伪造。
+- 显著性必须有实际检验设计、方法、校正和图上标记；本 CLI 不自动做显著性检验，散点/直方图等不补造误差线或星号。
 
-## 误差线与显著性标记
+## 灰度与冗余编码
 
-- 误差线**必须写明定义**：SD（离散程度）、SEM（均值标准误）、95% CI（区间估计）三选一，并给样本量 n。
-- 显著性标记：写清检验方法（t/Welch/ANOVA/卡方等）与校正（Tukey/Holm/Bonferroni），标在图上且图注可独立读懂。
-- 色标（colormap）：连续量用感知均匀色标（如 viridis），标出最小值/最大值与单位；分类色标只用于类别，不用彩虹色标。
+- 使用 Okabe-Ito；两颜色感知亮度差 `<0.05` 记为灰度颜色单独编码碰撞。
+- 碰撞时，折线必须给每组唯一 linestyle（并辅以 marker），散点给唯一 marker，柱/直方图/箱线给唯一 hatch；图例须能对应。>7 组拒绝硬塞，先分面或聚合。
+- `grayscale.distinguishable=false` 或 `grayscale_check=failed_color_only` 时，`overall` **不能写 pass**。实际添加冗余编码后写 `overall=redundant_encoding_applied` 和 `redundant_encoding.applied=true`；未实际添加则 finalize 转 partial。
+- 连续相关热图用 viridis、固定 [-1,1] 色标并标注数值；其灰度规则与分类系列不同。
 
-## 图注（独立于正文可读懂）
+## 图注与一致性
 
-图注至少含：**面板编号、变量与单位、分组定义、样本量、误差线定义、统计方法与显著性水平、缩写解释**。示例结构：
+图注写变量、分组、源行数、实际绘制 n、单位和必要缩写；没有误差线/显著性时明确未绘制，不编造统计方法。单位未知就写待字典确认，不猜。
 
-> Figure 1. Sepal length (cm) of Iris species. Points are individual samples (n=50 per species); horizontal bars are mean ± SD. Groups compared by one-way ANOVA (p=0.002) with Tukey HSD post-hoc; *** p<0.001.
+出图前核对：数值、坐标类型、图例系列、色标范围、误差线定义与源数据一致；PDF 有 `%PDF-` 和 EOF，PNG 可解码且有实测尺寸/DPI。证据写入 `evidence`，文件路径可被 finalize 重读。
 
-## 可读性规范
+## result 草稿与 finalize
 
-- **配色**：色盲安全（Okabe-Ito 或等价）；导出前做灰度检查（灰度下仍可区分系列）。
-- **字号**：单栏缩放到目标栏宽后最小字号 ≥ 7 pt（正文 8–10 pt）；坐标轴标目清晰。
-- **网格线**：弱灰细线，不压过数据；去冗余边框。
-- **面板**：多面板按逻辑顺序编号（a/b/c…），留白足够，不互相挤压。
-
-## 发表级导出规范
-
-- **格式**：矢量 **PDF**（可编辑、字体嵌入）+ 位图 **PNG @ 300 dpi**（预览与投稿两用）。
-- **尺寸**：单栏宽约 3.5 in（89 mm）、双栏约 7 in（178 mm），按目标栏宽设 `figsize`；保存时指定 dpi。
-- **字体**：嵌入字体；中文/特殊符号用可用字体（`font-discovery` 定位），避免乱码。
-- **线宽与点**：线宽 ≥ 0.5 pt，散点大小可辨，不重叠可加抖动/透明。
-
-## 一致性校验（出图前必做）
-
-逐项核对：图的数值 == 源数据计算值；坐标轴类型（线性/对数）与刻度正确；单位与图例系列对应；误差线口径与标注一致；色标范围覆盖数据 min–max；面板编号与顺序一致。核对结果写进 `evidence`。
-
-## 输出契约（result.json）
-
-字段名以 `case.json` 的 `output_contract` 为准，同时尽量给出：
+字段名以 case 的 `output_contract` 为准。实际绘图草稿至少包含：
 
 ```json
 {
-  "case_id": "<原样复制>",
-  "status": "success | partial | unable_to_judge | refused",
-  "status_reason": "<非 success 必填>",
-  "data_summary": {"source": "...", "n_rows": 150, "fields": [{"name": "sepal_length", "type": "continuous", "unit": "cm"}, {"name": "species", "type": "categorical"}]},
-  "data_preparation": {"missing": [], "outliers": [], "duplicates_removed": 0, "change_log": []},
-  "chart_selection": {"purpose": "compare", "chosen": "boxplot", "reason": "分组连续变量比较", "rejected": [{"type": "pie", "reason": "角度比较不可靠"}]},
-  "encoding": {"x": "species", "y": "sepal_length", "color": "species", "facet": null},
-  "annotation": {"error_bar": {"type": "SD", "n": 50}, "significance": {"method": "ANOVA + Tukey HSD", "p": 0.002}},
-  "figures": [{"path": "/app/output/fig1.png", "format": "PNG", "dpi": 300}, {"path": "/app/output/fig1.pdf", "format": "PDF", "vector": true}],
+  "case_id": "<与 case 完全同值同类型>",
+  "status": "success",
+  "data_summary": {"source": "...", "n_rows": 6, "n_plotted": 6},
+  "chart_selection": {"chosen": "scatter", "reason": "..."},
+  "encoding": {"x": "x", "y": "y", "color": "group"},
+  "annotation": {"error_bar": null, "significance": null},
+  "figures": [
+    {"path": "/app/output/fig.png", "format": "PNG", "dims": [1038, 828], "dpi": 300.0},
+    {"path": "/app/output/fig.pdf", "format": "PDF", "vector": true}
+  ],
   "caption": "Figure 1. ...",
-  "readability": {"palette": "Okabe-Ito", "grayscale_check": "passed", "min_font_pt": 8},
-  "evidence": [{"item": "每个点的 y 值", "source": "plot.py + 数据列", "check": "与源数据一致"}],
-  "uncertainty": [], "unreported": [], "conflicts": [], "change_log": []
+  "readability": {"grayscale_check": "passed", "overall": "pass"},
+  "evidence": [{"item": "actual plotted data", "path": "/app/output/fig_plot_data.json"}],
+  "uncertainty": [], "conflicts": []
 }
 ```
 
-- **图必须真实存在**于 `/app/output/`，`figures` 里写路径与格式；`evidence` 里写清"图上元素 ↔ 源数据"的核对。
-- **部分完成也先落盘**，诚实标注，再增量改进（预算 64 请求 / 900 秒 / 16384 tokens）。
+`finalize` 的行为：
 
-## 异常处理
+- case_id 必须非空，草稿与 case **同值且 JSON 类型相同**；不把不匹配改成 success。
+- 识别 JSON-Schema 风格 `required/properties`、`required_fields`、`fields` 和简单字段映射，检查必填字段及已识别类型；未知合同形状给 warning，不谎称已校验。
+- 递归检查 figures/report/evidence 等声明的文件引用存在且非空；重读 PNG/PDF，核对格式、声明 dims 和 DPI。
+- 任一校验失败、灰度状态矛盾或缺真实图时，写 `status=partial` 和具体 `status_reason`；没有默认 success。
+- 原子写入后重读并比较完整 JSON，再标记 `finalization.reread_verified=true`。只有这个子命令写最终 `result.json`，且必须最后运行。
 
-| 情况 | 识别 | 处置 |
-|---|---|---|
-| 数值存成文本 | 读入后类型为 str | 先解析，失败标 `parse_error`，不猜值 |
-| 缺失/异常/重复 | 哨兵/物理边界/主键重复 | 只标注或写明删除依据，不静默 |
-| 类别过多 | 分类水平 >7 | 分面/分块/聚合前若干类，不硬塞一图 |
-| 量纲差异大 | 不同变量差数量级 | 分面/对数轴（明确标注），不强行双轴 |
-| 样本量不足 | 组内 n 太小 | 用点图展示个体，不画误导性误差线，标 `uncertainty` |
-| 中文字体缺失 | 渲染方块 | `font-discovery` 找可用字体，找不到就英文标注 + `uncertainty` |
-| 导出失败 | 写图报错 | 检查路径/权限/dpi，标 `partial`，不空输出 |
-| 灰度/色觉不可辨 | 配色单色无法区分 | 换 Okabe-Ito + 灰度检查 |
-| 图例与数据不对应 | 系列名/颜色错位 | 重核对，写 `conflicts` |
+## 输出前硬门
 
-## 输出前硬门（写完 result.json 必查，缺一即 partial）
+1. PNG/PDF 真实存在、非空、可重读，声明路径/格式/dims/DPI 与实测一致。
+2. 图上数值与实际 complete-case 数据快照一致，代码和调用参数足以重跑。
+3. 选型与数据类型/目的相符；零基线只用于柱/条长度编码。
+4. **若画了误差线**，定义、n、df/t 临界值齐全；**若画了显著性**，检验与校正齐全。未画则相应项为 null。
+5. 图注独立可读，无虚构单位或统计；缺失、排除和失败不静默。
+6. 灰度失败不得同时 overall pass；需要 shape/linestyle/hatch 时已真实绘制并记录。
+7. `result.json` 只能由最后的 finalize 生成；部分完成必须 partial + 原因。
 
-1. **图真实生成**：`/app/output/` 有 PNG（300dpi）与 PDF（矢量），路径写进 `figures`。
-2. **数值一致**：图上每个元素与源数据核对一致（见一致性校验）。
-3. **选型有据**：图表选择写了理由，且写明不推荐图型的原因。
-4. **误差线有定义**：SD/SEM/CI 写明是哪一种 + 样本量。
-5. **显著性有方法**：显著性标记写了检验方法与校正。
-6. **图注独立可读**：含面板编号、单位、样本量、统计方法。
-7. **可读性达标**：色盲安全 + 灰度可辨 + 最小字号达标。
-8. **导出达标**：矢量 PDF + 300 dpi PNG，字体嵌入，尺寸匹配栏宽。
-9. **诚实**：缺失/异常/重复/失败不静默；字段与 `output_contract` 一致。
+## 本地测试
 
-## 自查清单（写 result.json 前逐项核对）
+```bash
+python -m unittest discover -s tests -v
+```
 
-- [ ] 读了 `case.json`、`task.md`、数据字典，用真实数据路径。
-- [ ] 缺失/异常/重复已识别并记录，无静默处理。
-- [ ] 数据类型与目的判定正确，图型选择有理由。
-- [ ] 编码映射合理（位置/长度给关键量，颜色给类别，不用面积/角度编码数值）。
-- [ ] 误差线定义、显著性标记、色标范围齐全且与源数据一致。
-- [ ] 图注独立可读，含单位/样本量/统计方法。
-- [ ] 色盲友好 + 灰度可辨 + 字号达标 + 面板编号一致。
-- [ ] PDF（矢量、字体嵌入）+ PNG（300dpi）均已导出，尺寸匹配栏宽。
-- [ ] `result.json` 含 `case_id`，字段与 `output_contract` 一致，状态诚实。
+测试用临时小 CSV 实际生成并用 PIL 验证 PNG、检查 PDF、代码/快照/图注，验证 finalize 成功及 case_id/缺产物/灰度矛盾失败，并核对 t 临界值和 SciPy 独立反函数。无需安装依赖。
