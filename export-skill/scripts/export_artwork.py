@@ -71,6 +71,20 @@ def load_make_figure(script_path):
     return mod.make_figure
 
 
+def call_make_figure(make_figure):
+    """容错调用 make_figure()：兼容返回 Figure / (fig, ax) / None（回退 gcf）。"""
+    r = make_figure()
+    if r is None:
+        if _HAVE_MPL:
+            fig = plt.gcf()
+            if fig.get_axes():
+                return fig
+        raise RuntimeError("make_figure() 返回 None 且无当前图")
+    if isinstance(r, (tuple, list)) and len(r) >= 1:
+        return r[0]
+    return r
+
+
 def to_inches(value, unit=None):
     """物理尺寸换算为英寸。unit: in/inch/mm/cm。"""
     if value is None:
@@ -396,7 +410,7 @@ def main(argv=None):
 
         make_figure = load_make_figure(args.make_figure_script)
         applied = apply_rcparams(req)
-        fig = make_figure()
+        fig = call_make_figure(make_figure)
         path, fmt, export_info = export_figure(fig, req, args.output_dir)
         measured = measure_file(path, fmt)
         preflight = build_preflight(req, path, fmt, measured, applied)

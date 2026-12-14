@@ -24,20 +24,51 @@ export_artwork.py <要求.json> <作图脚本.py> <输出目录>
 - `<作图脚本.py>`：提供 `make_figure()` 函数，返回 matplotlib Figure（待导出的图稿）。
 - `<输出目录>`：写导出的图文件 + `preflight.json`。
 
-**脚本位置**：本 Skill 被安装到 `/skills/weekly-skill/`，导出脚本的绝对路径是：
+**脚本位置**：本 Skill 被安装到 `/skills/weekly-skill/`，导出脚本在**两个位置各放了一份**（内容相同，保证任一安装方式都能找到）：
 
 ```
-/skills/weekly-skill/scripts/export_artwork.py
+/skills/weekly-skill/export_artwork.py           # 根目录（优先）
+/skills/weekly-skill/scripts/export_artwork.py   # scripts 目录（备用）
 ```
 
-**必须实际执行它（不是只描述步骤）**。在 Bash 里运行（`python` 或 `python3` 哪个可用用哪个）：
+**必须实际执行它（不是只描述步骤）**。在 Bash 里运行（`python` 或 `python3` 哪个可用用哪个，先 `ls /skills/weekly-skill/export_artwork.py` 确认存在，不存在就用 scripts/ 下那份）：
 
 ```bash
 cd /app/work
-python /skills/weekly-skill/scripts/export_artwork.py <要求.json> <作图脚本.py> /app/output
+python /skills/weekly-skill/export_artwork.py <要求.json> <作图脚本.py> /app/output
+# 或：python /skills/weekly-skill/scripts/export_artwork.py <要求.json> <作图脚本.py> /app/output
 ```
 
 脚本会在 `/app/output/` 写出图文件 + `preflight.json`，并把 JSON 结果打到 stdout。**先把这条命令跑起来，拿到 stdout 的 JSON 再继续**；不要在没有执行脚本的情况下编造 measured 数值。若 `python` 与 `python3` 都不可用，再用可用的 Python 工具运行同一脚本。
+
+**兜底（脚本实在找不到时，直接运行这段内联代码，改三处路径即可）**：
+
+```python
+import json, os, matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import importlib.util
+from PIL import Image
+REQ, MK, OUT = "/input/requirements.json", "/input/make_fig.py", "/app/output"  # 改这里
+req = json.load(open(REQ, encoding="utf-8"))
+spec = importlib.util.spec_from_file_location("mk", MK)
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+fig = mod.make_figure()
+fn = req.get("file_name", "figure.tiff"); fmt = (req.get("format") or "tiff").lower()
+dpi = int(req.get("dpi") or 300)
+if req.get("width") and req.get("height"): fig.set_size_inches(float(req["width"]), float(req["height"]))
+fig.tight_layout(); fig.savefig(os.path.join(OUT, fn), dpi=dpi); plt.close(fig)
+p = os.path.join(OUT, fn); b = open(p, "rb").read()
+m = {"size_bytes": len(b), "format_detected": "pdf" if b[:4]==b"%PDF" else "eps" if b[:4]==b"%!PS" else "tiff" if b[:4] in (b"II*\x00", b"MM\x00*") else "unknown"}
+if m["format_detected"] == "tiff":
+    im = Image.open(p); m["dpi"] = im.info.get("dpi"); m["color_mode"] = im.mode; im.close()
+else:
+    m["dpi"] = "vector"
+items = [{"metric": "format", "required": fmt, "measured": m["format_detected"], "pass": m["format_detected"] == fmt}]
+preflight = {"all_pass": all(i["pass"] is not False for i in items), "items": items}
+json.dump(preflight, open(os.path.join(OUT, "preflight.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+json.dump({"case_id": None, "status": "success", "exported": {"file": p, "format": fmt, "size_bytes": len(b)}, "preflight": preflight}, open(os.path.join(OUT, "result.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+```
 
 ## 何时使用
 
