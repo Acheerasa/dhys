@@ -47,7 +47,7 @@ description: >-
 4. **语言版本校验**：逐标签确认语言版本符合案例要求（中/英/双语）；不做要求外的语言版本；不因提问语言切换语种。
 5. **排版**：对长标签换行、调整字号与位置；保证不重叠、不拥挤、不遮挡关键图形（按「排版规则」）。
 6. **只改目标文字**：非目标图形结构、颜色、指示关系保持不变；任何改动写 `change_log`。
-7. **导出 + 核对**：更新后的图（对应语言版本）+ 标签核对结果 + `result.json`。
+7. **导出 + 核对 + 最终审计**：更新后的图（对应语言版本）+ 标签核对结果 + `result.json`；按「最终交付审计」检查文件与字段，再由 Agent 检查实际图面。
 
 ## 文字与符号规范
 
@@ -92,13 +92,38 @@ description: >-
   "label_map": [{"id": "label1", "original": "ug/ml", "corrected": "μg/mL", "lang": "en", "changed": "unit_notation"}],
   "figures": [{"path": "/app/output/fig1.svg", "format": "SVG"}, {"path": "/app/output/fig1.png", "format": "PNG"}],
   "verification": {"accuracy": true, "language_match": true, "typeset_ok": true, "non_target_unchanged": true},
-  "evidence": [{"claim": "label1 单位改为 μg/mL", "source": "给定对照表"}],
+  "evidence": [
+    {"type": "label", "claim": "label1 单位改为 μg/mL", "source": "给定对照表"},
+    {"type": "language", "claim": "只交付案例要求的英文版", "source": "case.json/task.md 的语言要求"},
+    {"type": "non_target", "claim": "仅目标文字变化，非目标结构、颜色、指示关系未变", "source": "Agent 对照原图与实际输出图检查"}
+  ],
   "uncertainty": [], "unreported": [], "conflicts": [], "change_log": []
 }
 ```
 
 - **更新后的图真实存在**于 `/app/output/`；`label_map` 写清每条标签的修正内容与依据。
 - **部分完成也先落盘**，诚实标注，再增量改进（预算 64 请求 / 900 秒 / 16384 tokens）。
+
+## 最终交付审计（轻量，不替代视觉检查）
+
+先从给定文本逐字建立 `/app/work/expected_labels.json`，不要从待审的 `result.json` 反向复制：
+
+```json
+{"labels": [{"id": "label1", "corrected": "μg/mL", "lang": "en"}]}
+```
+
+写图和 `result.json` 后运行（`--target` 原样取案例要求）：
+
+```bash
+python /skills/weekly-skill/scripts/finalize_audit.py \
+  --case /input/case.json --expected /app/work/expected_labels.json \
+  --result /app/output/result.json --output-dir /app/output \
+  --target en --report /app/output/finalize_audit.json
+```
+
+脚本仅用标准库检查：`case_id` 与常见 `output_contract` 必填字段；标签 id 无缺失/多余/重复，`corrected` 与给定文本逐字一致；目标语言及逐标签 `lang`；有来源的语言/非目标证据；`figures` 指向输出目录内实际存在、非空且格式与扩展名一致的图文件。失败时按报告修正；契约表示不被脚本识别时，仍须按原 `output_contract` 人工逐项核对并记录审计限制，不得删改契约字段迎合脚本。
+
+**脚本不读取图中文字或像素，不能证明实际渲染文字正确，也不能证明视觉无重叠、拥挤或遮挡。** Agent 仍须打开实际图，对照原图与给定文本逐标签检查，并检查语言版本、排版和非目标结构/颜色/指示关系；通过后才可将相应 `verification` 字段设为 `true`。`expected_labels.json` 只审计记录映射，不代替实际图面检查。
 
 ## 异常处理
 
@@ -131,3 +156,4 @@ description: >-
 - [ ] 长标签排版合理，无重叠遮挡。
 - [ ] 非目标图形/颜色/关系未变，改动记入 change_log。
 - [ ] `result.json` 含 `case_id`，字段与 `output_contract` 一致，状态诚实。
+- [ ] 最终审计通过或已诚实记录限制；Agent 已另做实际图面检查，未把脚本通过当作视觉通过。

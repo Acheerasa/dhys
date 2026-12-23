@@ -9,6 +9,7 @@
   dedup        <json>  报告重复；仅显式 --keep 时合并
   report       <json>  从清洗后数据生成字段级质量报告
   run          <csv> --rules R --cleaned C --report Q  按明确规则端到端清洗
+  execute      --workorder W  从显式 JSON 工作单完成 run、草稿与 finalize
   finalize     --case case.json --draft result_draft.json --output result.json
 
 诊断命令不会自动写 /app/output/result.json；只有 finalize 写最终结果。
@@ -33,10 +34,10 @@ import sys
 from collections import Counter, OrderedDict
 from pathlib import Path
 
-# Only generic textual/blank tokens are missing without a data dictionary.
-# Numeric sentinels (including 9999, -999 and -9999) require an explicit field rule.
-MISSING_TOKENS = {"", "-", ".", "na", "n/a", "nan", "null", "none", "nil",
-                  "missing", "n.d.", "nd", "nq"}
+# Only blank values are missing without a data dictionary. Even familiar tokens
+# such as "NA", "ND", "-", "." and "null" can be real categorical strings;
+# every non-blank missing sentinel therefore requires an explicit field rule.
+MISSING_TOKENS = set()
 CENSORED_TOKENS = {"<lod", "未检出", "低于检出限"}
 NOT_MEASURED_TOKENS = {"未检测", "未报告", "not measured", "not_measured"}
 UNIT_RE = r"(?:mg/L|ug/L|µg/L|μg/L|g/L|mg/ml|ng/ml|%|‰|kg|g|mg|µg|μg|ng|pg|mol|M|mM|uM|µM|μM|s|min|h|day|d)"
@@ -172,7 +173,11 @@ def classify_missing(value, field_rule=None):
         return {"status": "missing", "missing": True, "censored": False,
                 "reason": "blank_or_declared_missing"}
     censored = CENSORED_TOKENS | {str(v).strip().lower() for v in rule.get("censored_sentinels", [])}
-    if low in censored or low.startswith("<") or low.startswith("≤"):
+    numeric_bound = re.match(
+        r"^<\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:\s*[A-Za-zµμ%‰/]+)?$",
+        low,
+    )
+    if low in censored or numeric_bound:
         return {"status": "censored", "missing": False, "censored": True,
                 "reason": "below_limit_of_detection"}
     not_measured = NOT_MEASURED_TOKENS | {str(v).strip().lower() for v in rule.get("not_measured_sentinels", [])}
@@ -200,20 +205,18 @@ def parse_number(s, field_rule=None):
                 None, "numeric" if math.isfinite(value) else "parse_error",
                 None if math.isfinite(value) else "non_finite_number", raw)
     t = str(s).strip()
-    # Accept thousands separators only when their grouping is valid; otherwise
-    # report a parse error rather than silently deleting punctuation.
-    compact = t.replace(" ", "")
-    if "," in compact and not re.match(r"^[+-]?(?:\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:[eE][+-]?\d+)?(?:\([^)]*\))?$", compact):
-        # Unit suffixes are handled below; a simple numeric comma failure is explicit.
-        numeric_part = re.split(r"\s+", t, maxsplit=1)[0]
-        if "," in numeric_part:
-            return (False, None, None, "parse_error", "invalid_thousands_separator", raw)
-    t2 = t.replace(",", "")
     unit = None
-    numeric_text = t2
-    m = re.match(r"^(.+?)\s*(" + UNIT_RE + r")$", t2, flags=re.I)
+    numeric_text = t
+    m = re.match(r"^(.+?)\s*(" + UNIT_RE + r")$", t, flags=re.I)
     if m and m.group(1).strip():
         numeric_text, unit = m.group(1).strip(), m.group(2)
+    # Validate only the numeric part, so valid "1,234 mg" is accepted while
+    # "12,34 mg" remains an explicit error. Never delete invalid punctuation.
+    compact = numeric_text.replace(" ", "")
+    if "," in compact and not re.match(
+            r"^[+-]?(?:\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:[eE][+-]?\d+)?$", compact):
+        return (False, None, unit, "parse_error", "invalid_thousands_separator", raw)
+    numeric_text = compact.replace(",", "")
     negative_parentheses = False
     pm = _PAREN_NUM.match(numeric_text)
     if pm:
@@ -279,17 +282,21 @@ def normalize_key(s):
     return t
 
 
-def dedup_rows(table, keys=None, keep=None):
+def dedup_rows(table, keys=None, keep=None, normalize=False, field_rules=None):
     """Report duplicates and merge only when ``keep`` explicitly selects a rule.
 
+    Key comparison is exact unless ``normalize=True`` is explicitly requested.
     keys must all be actual headers. Rows with any blank/missing key are never
     merged. ``keep`` is one of first/last/most_complete; without it the original
     rows are returned unchanged and duplicate groups are only reported.
-    Row numbers are source CSV line numbers (header is line 1).
+    Row numbers are source CSV row numbers (header is row 1).
     """
     headers = table["headers"]
     rows = table["rows"]
     keys = list(keys or [])
+    field_rules = field_rules or {}
+    if not isinstance(normalize, bool):
+        raise ValueError("dedup normalize must be true or false")
     missing_headers = [k for k in keys if k not in headers]
     if missing_headers:
         raise ValueError("dedup key columns not found: " + ", ".join(missing_headers))
@@ -301,10 +308,14 @@ def dedup_rows(table, keys=None, keep=None):
     for i, row in enumerate(rows):
         if keys:
             key_values = [row[j] if j < len(row) else "" for j in kidx]
-            if any(classify_missing(v)["missing"] for v in key_values):
+            if any(classify_missing(v, field_rules.get(k))["missing"]
+                   for v, k in zip(key_values, keys)):
                 invalid_key_rows.append(i)
                 continue
-            signature = tuple(normalize_key(v) for v in key_values)
+            signature = tuple(
+                normalize_key(v) if normalize else ("" if v is None else str(v))
+                for v in key_values
+            )
             kind = "key"
         else:
             signature = tuple(row)
@@ -320,7 +331,9 @@ def dedup_rows(table, keys=None, keep=None):
             retained = indices[-1]
         elif keep == "most_complete":
             # Deterministic: maximum non-missing cells, then earliest source row.
-            retained = max(indices, key=lambda i: (sum(not classify_missing(v)["missing"] for v in rows[i]), -i))
+            retained = max(indices, key=lambda i: (
+                sum(not classify_missing(v, field_rules.get(h))["missing"]
+                    for h, v in zip(headers, rows[i])), -i))
         else:
             retained = indices[0]
         group = {
@@ -332,6 +345,7 @@ def dedup_rows(table, keys=None, keep=None):
             "retained_source_row": retained + 2 if keep else None,
             "action": "merge" if keep else "report_only",
             "keep_rule": keep,
+            "normalized": normalize if keys else False,
         }
         groups.append(group)
         if keep:
@@ -340,11 +354,12 @@ def dedup_rows(table, keys=None, keep=None):
                     merge_by_row[i] = retained
                     log.append({"action": "merge_duplicate", "source_row": i + 2,
                                 "original_row_index": i, "retained_source_row": retained + 2,
-                                "keys": keys, "old_value": rows[i], "new_value": None,
+                                "fields": keys or headers, "keys": keys,
+                                "old_value": rows[i], "new_value": None,
                                 "rule": keep, "reason": "explicit duplicate keep rule"})
     for i in invalid_key_rows:
         log.append({"action": "retain_missing_key", "source_row": i + 2,
-                    "original_row_index": i, "keys": keys, "old_value": rows[i],
+                    "original_row_index": i, "fields": keys, "keys": keys, "old_value": rows[i],
                     "new_value": rows[i], "reason": "missing key; duplicate status unresolved"})
     kept = [row for i, row in enumerate(rows) if i not in merge_by_row]
     if not groups and not log:
@@ -368,6 +383,27 @@ def row_reconciliation(table, audit=None):
     return {"raw": raw, "cleaned": cleaned, "dropped": dropped, "merged": merged}
 
 
+def _numeric_field(rule, values):
+    """Use dictionary type first; otherwise require numeric evidence in the column."""
+    rule = rule or {}
+    data_type = str(rule.get("data_type", "")).strip().lower()
+    if data_type in {"text", "string", "categorical", "category", "date", "datetime"}:
+        return False
+    if data_type in {"numeric", "number", "integer", "int", "float", "decimal"}:
+        return True
+    if any(k in rule for k in ("source_unit", "target_unit", "value_range", "min", "max")):
+        return True
+    return any(parse_number(v, rule)[0] for v in values)
+
+
+def _change_source_row(change):
+    row = change.get("source_row")
+    if row is not None:
+        return row
+    index = change.get("original_row_index")
+    return index + 2 if index is not None else None
+
+
 def field_report(table, audit=None):
     headers = table["headers"]
     rows = table["rows"]
@@ -376,39 +412,68 @@ def field_report(table, audit=None):
     changes = audit.get("change_log", table.get("change_log", [])) if audit is not None else table.get("change_log")
     conversions = audit.get("conversion_log", table.get("conversion_log", [])) if audit is not None else table.get("conversion_log")
     groups = audit.get("duplicate_groups", table.get("duplicate_groups", [])) if audit is not None else table.get("duplicate_groups")
+    retained = set(audit.get("retained_source_rows", [])) if audit else None
+
+    def is_retained(change):
+        source_row = _change_source_row(change)
+        return retained is None or source_row is None or source_row in retained
+
     report = []
     for ci, h in enumerate(headers):
         col = [r[ci] if ci < len(r) else "" for r in rows]
-        statuses = [classify_missing(v, rules.get(h)) for v in col]
+        rule = rules.get(h)
+        statuses = [classify_missing(v, rule) for v in col]
         missing = sum(s["missing"] for s in statuses)
         censored = sum(s["censored"] for s in statuses)
         numeric_ok = 0
         parse_err = 0
         raw_units = Counter()
-        for v, status in zip(col, statuses):
-            if status["status"] != "valid":
-                continue
-            res = parse_number(v, rules.get(h))
-            if res[0]:
-                numeric_ok += 1
-                if res[2] is not None:
-                    raw_units[res[2]] += 1
-            elif res[3] == "parse_error":
-                parse_err += 1
-        outlier_flags = detect_outliers_series(col, field_rule=rules.get(h)) if numeric_ok >= 4 else {}
-        field_changes = [c for c in (changes or []) if c.get("field") == h or h in c.get("fields", [])]
-        field_conversions = [c for c in (conversions or []) if c.get("field") == h]
+        numeric_field = _numeric_field(rule, col)
+        if numeric_field:
+            for v, status in zip(col, statuses):
+                if status["status"] != "valid":
+                    continue
+                res = parse_number(v, rule)
+                if res[0]:
+                    numeric_ok += 1
+                    if res[2] is not None:
+                        raw_units[res[2]] += 1
+                elif res[3] == "parse_error":
+                    parse_err += 1
+        all_field_changes = [
+            c for c in (changes or [])
+            if c.get("field") == h or h in (c.get("fields") or [])
+        ]
+        field_conversions = [
+            c for c in (conversions or []) if c.get("field") == h and is_retained(c)
+        ]
+        if audit and audit.get("outlier_mode") == "explicit_value_range":
+            field_outliers = [
+                c for c in all_field_changes
+                if c.get("action") == "flag_outlier" and is_retained(c)
+            ]
+            outlier_count = len(field_outliers)
+            outlier_rows = sorted(_change_source_row(c) for c in field_outliers)
+        else:
+            outlier_flags = detect_outliers_series(col, field_rule=rule) if numeric_ok >= 4 else {}
+            outlier_count = len(outlier_flags)
+            outlier_rows = [i + 2 for i in sorted(outlier_flags)]
         field_groups = []
         for group in groups or []:
             if group.get("kind") == "exact" or h in group.get("keys", []):
                 field_groups.append(group)
-        affected = sorted({c.get("source_row", c.get("original_row_index") + 2)
-                           for c in field_changes + field_conversions
-                           if c.get("source_row") is not None or c.get("original_row_index") is not None})
-        actions = sorted({str(c.get("action", c.get("rule", "change"))) for c in field_changes + field_conversions})
+        affected = sorted({
+            row for row in (_change_source_row(c) for c in all_field_changes + field_conversions)
+            if row is not None
+        })
+        actions = sorted({
+            str(c.get("action", c.get("rule", "change")))
+            for c in all_field_changes + field_conversions
+        })
         report.append({
             "field": h,
             "n": n,
+            "data_type": "numeric" if numeric_field else "text_or_unspecified",
             "missing": missing,
             "missing_rate": round(missing / n, 4) if n else 0,
             "censored": censored,
@@ -416,8 +481,14 @@ def field_report(table, audit=None):
             "numeric_count": numeric_ok,
             "parse_errors": parse_err,
             "raw_units": dict(raw_units),
-            "outliers": len(outlier_flags),
-            "outlier_rows": [i + 2 for i in sorted(outlier_flags)],
+            "outliers": outlier_count,
+            "outlier_rows": outlier_rows,
+            "outlier_scope": (
+                ("explicit_value_range" if rule and any(
+                    k in rule for k in ("value_range", "min", "max")) else "not_requested")
+                if audit and audit.get("outlier_mode") == "explicit_value_range"
+                else "diagnostic_iqr"
+            ),
             "duplicate_groups": len(field_groups) if groups is not None else "unreported",
             "conversions": len(field_conversions) if conversions is not None else "unreported",
             "action": actions if changes is not None or conversions is not None else "unreported",
@@ -431,21 +502,60 @@ UNIT_FACTORS = {
     ("g/l", "mg/ml"): 1.0, ("g", "mg"): 1000.0, ("mg", "μg"): 1000.0,
     ("mg", "µg"): 1000.0, ("μg", "ng"): 1000.0, ("µg", "ng"): 1000.0,
     ("kg", "g"): 1000.0, ("h", "min"): 60.0, ("min", "s"): 60.0,
-    ("d", "h"): 24.0, ("day", "h"): 24.0, ("%", "fraction"): 0.01,
-    ("fraction", "%"): 100.0, ("%", "‰"): 10.0, ("‰", "%"): 0.1,
+    ("d", "h"): 24.0, ("day", "h"): 24.0,
+    ("m", "mm"): 1000.0, ("mm", "um"): 1000.0,
+    ("mm", "µm"): 1000.0, ("mm", "μm"): 1000.0,
+    ("%", "fraction"): 0.01, ("fraction", "%"): 100.0,
+    ("%", "‰"): 10.0, ("‰", "%"): 0.1,
 }
 
 
+def _explicit_value_range(rule):
+    """Return an explicitly declared (minimum, maximum), never a guessed range."""
+    minimum, maximum = rule.get("min"), rule.get("max")
+    declared = rule.get("value_range")
+    if declared is not None:
+        if minimum is not None or maximum is not None:
+            raise ValueError("use either value_range or min/max, not both")
+        if isinstance(declared, dict):
+            minimum, maximum = declared.get("min"), declared.get("max")
+        elif isinstance(declared, (list, tuple)) and len(declared) == 2:
+            minimum, maximum = declared
+        else:
+            raise ValueError("value_range must be [min, max] or an object with min/max")
+    bounds = []
+    for label, value in (("min", minimum), ("max", maximum)):
+        if value is None:
+            bounds.append(None)
+            continue
+        if isinstance(value, bool):
+            raise ValueError("QC " + label + " must be a finite number")
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("QC " + label + " must be a finite number")
+        if not math.isfinite(number):
+            raise ValueError("QC " + label + " must be a finite number")
+        bounds.append(number)
+    if bounds[0] is not None and bounds[1] is not None and bounds[0] > bounds[1]:
+        raise ValueError("QC minimum exceeds maximum")
+    return bounds[0], bounds[1]
+
+
 def apply_field_rules(table, field_rules):
-    """Apply only explicit per-field conversions; otherwise annotate in logs."""
+    """Apply explicit conversions and QC flags; never impute or drop a value."""
     rows = [list(r) for r in table["rows"]]
     headers = table["headers"]
     change_log, conversion_log = [], []
     for field, rule in field_rules.items():
         if field not in headers:
             raise ValueError("field rule references missing column: " + field)
+        if not isinstance(rule, dict):
+            raise ValueError("field rule must be an object: " + field)
         ci = headers.index(field)
         target_unit = rule.get("target_unit")
+        minimum, maximum = _explicit_value_range(rule)
+        numeric_field = _numeric_field(rule, [r[ci] if ci < len(r) else "" for r in rows])
         for i, row in enumerate(rows):
             old = row[ci] if ci < len(row) else ""
             parsed = parse_number(old, rule)
@@ -455,39 +565,119 @@ def apply_field_rules(table, field_rules):
                 change_log.append({**base, "new_value": old, "action": "flag_" + parsed[3],
                                    "status": parsed[3], "reason": "value retained; no imputation"})
                 continue
+            if not numeric_field:
+                continue
             if not parsed[0]:
                 change_log.append({**base, "new_value": old, "action": "flag_parse_error",
-                                   "parse_error": parsed[4], "reason": "value retained"})
+                                   "status": "parse_error", "parse_error": parsed[4],
+                                   "reason": "value retained"})
                 continue
             value, raw_unit = parsed[1], parsed[2]
             source_unit = raw_unit if raw_unit is not None else rule.get("source_unit")
-            if target_unit is None:
-                continue
-            if source_unit is None:
-                change_log.append({**base, "new_value": old, "action": "conversion_unavailable",
-                                   "raw_unit": raw_unit, "target_unit": target_unit,
-                                   "reason": "source unit not declared"})
-                continue
-            if str(source_unit).lower() == str(target_unit).lower():
-                factor = 1.0
-            else:
-                factor = UNIT_FACTORS.get((str(source_unit).lower(), str(target_unit).lower()))
-            if factor is None:
-                change_log.append({**base, "new_value": old, "action": "conversion_unavailable",
-                                   "raw_unit": source_unit, "target_unit": target_unit,
-                                   "reason": "no explicit conversion factor"})
-                continue
-            new_value = value * factor
-            row[ci] = format(new_value, ".15g")
-            entry = {**base, "new_value": row[ci], "old_unit": source_unit,
-                     "raw_unit": raw_unit, "new_unit": target_unit, "factor": factor,
-                     "action": "convert_unit", "status": parsed[3]}
-            conversion_log.append(entry)
-            change_log.append(dict(entry))
+            conversion_failed = False
+            if target_unit is not None:
+                if source_unit is None:
+                    change_log.append({**base, "new_value": old, "action": "conversion_unavailable",
+                                       "raw_unit": raw_unit, "target_unit": target_unit,
+                                       "reason": "source unit not declared"})
+                    conversion_failed = True
+                else:
+                    if str(source_unit).lower() == str(target_unit).lower():
+                        factor = 1.0
+                    else:
+                        factor = UNIT_FACTORS.get((str(source_unit).lower(), str(target_unit).lower()))
+                    if factor is None:
+                        change_log.append({**base, "new_value": old, "action": "conversion_unavailable",
+                                           "raw_unit": source_unit, "target_unit": target_unit,
+                                           "reason": "no explicit conversion factor"})
+                        conversion_failed = True
+                    else:
+                        value = value * factor
+                        # 17 significant digits preserve a binary64 round trip.
+                        row[ci] = format(value, ".17g")
+                        entry = {**base, "new_value": row[ci], "old_unit": source_unit,
+                                 "raw_unit": raw_unit, "new_unit": target_unit, "factor": factor,
+                                 "action": "convert_unit", "status": parsed[3]}
+                        conversion_log.append(entry)
+                        change_log.append(dict(entry))
+            if not conversion_failed and (minimum is not None or maximum is not None):
+                if ((minimum is not None and value < minimum) or
+                        (maximum is not None and value > maximum)):
+                    change_log.append({
+                        **base, "new_value": row[ci], "action": "flag_outlier",
+                        "status": "outlier_physical", "outlier": "physical",
+                        "qc_value": value, "value_range": [minimum, maximum],
+                        "unit": target_unit if target_unit is not None else source_unit,
+                        "reason": "outside explicit value_range; value retained",
+                    })
     return {"headers": headers, "rows": rows, "meta": dict(table.get("meta", {}))}, change_log, conversion_log
 
 
+def build_cell_audit(raw, cleaned, field_rules, retained_indices, changes):
+    """One auditable entry per cleaned cell, retaining raw value and diagnostics."""
+    headers = cleaned["headers"]
+    numeric_fields = {}
+    for ci, field in enumerate(headers):
+        values = [r[ci] if ci < len(r) else "" for r in raw["rows"]]
+        numeric_fields[field] = _numeric_field(field_rules.get(field), values)
+    by_cell = {}
+    for change in changes:
+        field = change.get("field")
+        source_row = _change_source_row(change)
+        if field is not None and source_row is not None:
+            by_cell.setdefault((source_row, field), []).append(change)
+    audit = []
+    for cleaned_index, original_index in enumerate(retained_indices):
+        source_row = original_index + 2
+        raw_row = raw["rows"][original_index]
+        cleaned_row = cleaned["rows"][cleaned_index]
+        for ci, field in enumerate(headers):
+            rule = field_rules.get(field) or {}
+            raw_value = raw_row[ci] if ci < len(raw_row) else ""
+            value = cleaned_row[ci] if ci < len(cleaned_row) else ""
+            parsed = parse_number(raw_value, rule)
+            if parsed[3] in {"missing", "not_measured", "censored"}:
+                status = parsed[3]
+            elif numeric_fields[field]:
+                status = parsed[3]
+            else:
+                status = "text"
+            source_unit = (parsed[2] if parsed[2] is not None else rule.get("source_unit")) if numeric_fields[field] else None
+            parse_error = parsed[4] if numeric_fields[field] else None
+            entry = {
+                "source_row": source_row,
+                "original_row_index": original_index,
+                "field": field,
+                "raw_value": raw_value,
+                "value": value,
+                "status": status,
+                "raw_unit": parsed[2] if numeric_fields[field] else None,
+                "source_unit": source_unit,
+                "target_unit": rule.get("target_unit"),
+                "parse_error": parse_error,
+                "error": parse_error,
+                "outlier": None,
+                "changed": raw_value != value,
+            }
+            for change in by_cell.get((source_row, field), []):
+                if change.get("action") == "flag_outlier":
+                    entry["outlier"] = change.get("outlier", "physical")
+                elif change.get("action") == "conversion_unavailable":
+                    entry["error"] = change.get("reason", "conversion unavailable")
+                    entry["conversion_status"] = "unavailable"
+                elif change.get("action") == "convert_unit":
+                    entry["conversion_status"] = "converted"
+            audit.append(entry)
+    return audit
+
+
 def run_cleaning(input_path, rules_path, cleaned_path, report_path):
+    protected = {Path(input_path).resolve(), Path(rules_path).resolve()}
+    destinations = [Path(cleaned_path).resolve(), Path(report_path).resolve()]
+    if any(path in protected for path in destinations):
+        raise ValueError("cleaned/report destination must not overwrite input or rules")
+    if len(set(destinations)) != len(destinations):
+        raise ValueError("cleaned and report destinations must be different")
     with open(rules_path, encoding="utf-8") as fh:
         rules = json.load(fh)
     if not isinstance(rules, dict):
@@ -502,19 +692,34 @@ def run_cleaning(input_path, rules_path, cleaned_path, report_path):
         raise ValueError("dedup must be an object")
     keys = dedup_rule.get("keys", [])
     keep = dedup_rule.get("keep")
-    cleaned_rows, groups, dedup_log = dedup_rows(converted, keys, keep)
+    cleaned_rows, groups, dedup_log = dedup_rows(
+        converted, keys, keep, normalize=dedup_rule.get("normalize", False),
+        field_rules=field_rules,
+    )
     cleaned = {"headers": converted["headers"], "rows": cleaned_rows, "meta": converted.get("meta", {})}
     changes.extend(dedup_log)
+    merged_indices = {
+        c["original_row_index"] for c in dedup_log if c.get("action") == "merge_duplicate"
+    }
+    retained_indices = [i for i in range(len(raw["rows"])) if i not in merged_indices]
+    if len(retained_indices) != len(cleaned_rows):
+        raise RuntimeError("internal row-lineage reconciliation failed")
+    cells = build_cell_audit(raw, cleaned, field_rules, retained_indices, changes)
     audit = {"raw_rows": raw["rows"], "field_rules": field_rules,
              "change_log": changes, "conversion_log": conversions,
-             "duplicate_groups": groups}
+             "duplicate_groups": groups, "outlier_mode": "explicit_value_range",
+             "retained_source_rows": [i + 2 for i in retained_indices]}
     totals = row_reconciliation(cleaned, audit)
+    uncertainty = ([{"item": "duplicate_groups",
+                     "reason": "reported only; no explicit keep rule"}] if groups and not keep else [])
+    uncertainty.extend({
+        "item": "unit_conversion", "field": c.get("field"),
+        "source_row": _change_source_row(c), "reason": c.get("reason"),
+    } for c in changes if c.get("action") == "conversion_unavailable")
     quality = {"fields": field_report(cleaned, audit), "row_totals": totals,
                "duplicate_groups": groups, "change_log": changes,
-               "conversion_log": conversions,
-               "rules_source": rules_path,
-               "uncertainty": [{"item": "duplicate_groups",
-                                "reason": "reported only; no explicit keep rule"}] if groups and not keep else []}
+               "conversion_log": conversions, "cell_audit": cells,
+               "rules_source": rules_path, "uncertainty": uncertainty}
     cleaned_path = Path(cleaned_path)
     report_path = Path(report_path)
     cleaned_path.parent.mkdir(parents=True, exist_ok=True)
@@ -535,7 +740,8 @@ def run_cleaning(input_path, rules_path, cleaned_path, report_path):
         raise IOError("cleaned CSV row-count verification failed")
     return {"cleaned_data": str(cleaned_path), "quality_report": str(report_path),
             "row_totals": totals, "duplicate_groups": len(groups),
-            "merges_applied": bool(keep), "uncertainty": quality["uncertainty"]}
+            "merges_applied": any(c.get("action") == "merge_duplicate" for c in dedup_log),
+            "uncertainty": quality["uncertainty"]}
 
 
 def _utf8_stdio():
@@ -700,6 +906,85 @@ def finalize_result(case_path, draft_path, output_path):
     return verified
 
 
+def execute_workorder(workorder_path):
+    """Execute a fully explicit JSON workorder, then draft and finalize result.json.
+
+    All paths are resolved relative to the workorder file. This command does not
+    parse natural language or infer cleaning rules; ``result_base`` supplies any
+    case-specific contract fields and an explicit initial status.
+    """
+    with open(workorder_path, encoding="utf-8") as fh:
+        workorder = json.load(fh)
+    if not isinstance(workorder, dict):
+        raise ValueError("executable workorder must be a JSON object")
+    required_paths = ("case", "input", "rules", "cleaned", "report", "draft", "result")
+    missing = [key for key in required_paths if not isinstance(workorder.get(key), str) or not workorder[key]]
+    if missing:
+        raise ValueError("workorder path fields missing or invalid: " + ", ".join(missing))
+    base = workorder.get("result_base")
+    if not isinstance(base, dict):
+        raise ValueError("result_base must be an object containing case-specific fields and explicit status")
+    root = Path(workorder_path).resolve().parent
+
+    def resolve(key):
+        path = Path(workorder[key])
+        return path if path.is_absolute() else root / path
+
+    case_path = resolve("case")
+    input_path = resolve("input")
+    rules_path = resolve("rules")
+    cleaned_path = resolve("cleaned")
+    report_path = resolve("report")
+    draft_path = resolve("draft")
+    result_path = resolve("result")
+    protected = {case_path.resolve(), input_path.resolve(), rules_path.resolve()}
+    destinations = [cleaned_path.resolve(), report_path.resolve(), draft_path.resolve(), result_path.resolve()]
+    if any(path in protected for path in destinations):
+        raise ValueError("workorder destinations must not overwrite case, input, or rules")
+    if len(set(destinations)) != len(destinations):
+        raise ValueError("workorder cleaned/report/draft/result destinations must be different")
+    summary = run_cleaning(str(input_path), str(rules_path), str(cleaned_path), str(report_path))
+    with report_path.open(encoding="utf-8") as fh:
+        quality = json.load(fh)
+    with rules_path.open(encoding="utf-8") as fh:
+        rules = json.load(fh)
+    draft = dict(base)
+    draft["cleaned_table"] = {
+        "path": str(cleaned_path), "rows": summary["row_totals"]["cleaned"],
+    }
+    draft["quality_report"] = quality
+    draft["cell_audit"] = quality["cell_audit"]
+    draft["change_log"] = quality["change_log"]
+    draft["conversion_log"] = quality["conversion_log"]
+    draft["run_summary"] = summary
+    if "rules_applied" not in draft:
+        draft["rules_applied"] = [
+            {"field": field, "rule": rule, "basis": str(rules_path)}
+            for field, rule in rules.get("field_rules", rules.get("fields", {})).items()
+        ]
+        if rules.get("dedup"):
+            draft["rules_applied"].append({
+                "field": rules["dedup"].get("keys", []),
+                "rule": rules["dedup"], "basis": str(rules_path),
+            })
+    existing_uncertainty = draft.get("uncertainty", [])
+    if not isinstance(existing_uncertainty, list):
+        existing_uncertainty = [existing_uncertainty]
+    draft["uncertainty"] = existing_uncertainty + quality.get("uncertainty", [])
+    unavailable = [c for c in quality["change_log"] if c.get("action") == "conversion_unavailable"]
+    if unavailable and draft.get("status") == "success":
+        draft["status"] = "partial"
+        draft["status_reason"] = (
+            "explicit unit conversion unavailable for " + str(len(unavailable)) +
+            " cell(s); original values retained; see uncertainty and cell_audit"
+        )
+    draft_path.parent.mkdir(parents=True, exist_ok=True)
+    with draft_path.open("w", encoding="utf-8") as fh:
+        json.dump(draft, fh, ensure_ascii=False, indent=2, allow_nan=False)
+        fh.write("\n")
+    return finalize_result(str(case_path), str(draft_path), str(result_path))
+
+
 def main(argv=None):
     _utf8_stdio()
     ap = argparse.ArgumentParser(description="Deterministic scientific-data cleaning helper.")
@@ -723,6 +1008,8 @@ def main(argv=None):
     p.add_argument("--keys", default="", help="comma-separated header names; every key must exist")
     p.add_argument("--keep", choices=["first", "last", "most_complete"], default=None,
                    help="explicit merge/retention rule; omit for report-only")
+    p.add_argument("--normalize", action="store_true",
+                   help="explicitly normalize key case/space/full-width characters")
     p.add_argument("-o", "--out", default="-")
 
     p = sub.add_parser("run", help="execute an explicit cleaning-rules JSON")
@@ -731,6 +1018,9 @@ def main(argv=None):
     p.add_argument("--cleaned", required=True, help="cleaned_data.csv destination")
     p.add_argument("--report", required=True, help="quality report JSON destination")
     p.add_argument("-o", "--out", default="-", help="run summary JSON")
+
+    p = sub.add_parser("execute", help="run and finalize from an explicit JSON workorder")
+    p.add_argument("--workorder", required=True, help="UTF-8 executable workorder JSON")
 
     p = sub.add_parser("fix-encoding", help="repair common mojibake in a text file")
     p.add_argument("file")
@@ -742,13 +1032,28 @@ def main(argv=None):
     p.add_argument("--output", required=True)
 
     args = ap.parse_args(argv)
-    if args.cmd == "finalize":
+    if args.cmd in {"finalize", "execute"}:
         try:
-            result = finalize_result(args.case, args.draft, args.output)
+            if args.cmd == "finalize":
+                result = finalize_result(args.case, args.draft, args.output)
+            else:
+                result = execute_workorder(args.workorder)
         except Exception as exc:
-            print("finalize failed: " + str(exc), file=sys.stderr)
+            print(args.cmd + " failed: " + str(exc), file=sys.stderr)
             return 1
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.cmd == "execute":
+            # Keep the Agent-facing console small; full per-cell evidence is in result.json.
+            summary = {
+                "case_id": result.get("case_id"), "status": result.get("status"),
+                "row_totals": result.get("quality_report", {}).get("row_totals"),
+                "cleaned_data": result.get("run_summary", {}).get("cleaned_data"),
+                "quality_report": result.get("run_summary", {}).get("quality_report"),
+            }
+            if result.get("status_reason"):
+                summary["status_reason"] = result["status_reason"]
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("status") == "success" else 2
 
     def emit(obj):
@@ -784,7 +1089,10 @@ def main(argv=None):
             with open(args.json, encoding="utf-8") as fh:
                 t = json.load(fh)
             keys = [k.strip() for k in args.keys.split(",") if k.strip()]
-            kept, groups, log = dedup_rows(t, keys, args.keep)
+            kept, groups, log = dedup_rows(
+                t, keys, args.keep, normalize=args.normalize,
+                field_rules=t.get("field_rules", {}),
+            )
             result = {"headers": t["headers"], "rows": kept, "meta": t.get("meta", {}),
                       "duplicate_groups": groups, "n_duplicate_groups": len(groups),
                       "n_rows_removed": len(t["rows"]) - len(kept),

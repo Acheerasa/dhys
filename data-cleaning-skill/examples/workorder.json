@@ -1,0 +1,20 @@
+{
+  "case": "case.json",
+  "input": "input.csv",
+  "rules": "rules.json",
+  "cleaned": "out/cleaned_data.csv",
+  "report": "out/quality_report.json",
+  "draft": "out/result_draft.json",
+  "result": "out/result.json",
+  "result_base": {
+    "status": "success",
+    "evidence": [
+      {
+        "source": "rules.json",
+        "quote": "EXAMPLE ONLY: explicit per-field rules, value_range and dedup keep=first."
+      }
+    ],
+    "unreported": [],
+    "conflicts": []
+  }
+}

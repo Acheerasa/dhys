@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""export_artwork.py <要求.json> <作图脚本.py> <输出目录>
+"""Export a matplotlib figure and preflight the actual TIFF/PDF/EPS file.
 
-按给定技术规范导出科研图稿（TIFF/PDF/EPS），并对真实生成的文件逐项实测，写 preflight.json。
+Platform entry point (this file is deliberately self-contained):
+    python -X utf8 export_artwork.py <requirements.json> <figure.py> <output_dir>
 
-调用约定（平台固定）：
-    export_artwork.py <requirements.json> <make_figure_script.py> <output_dir>
-
-- requirements.json：file_name、format、物理尺寸、分辨率、颜色模式、压缩、字体、
-  透明度、线宽、文件大小限制等（键名容错，见 _get）。
-- make_figure_script.py：提供 make_figure()，返回 matplotlib Figure。
-- output_dir：写导出图文件 + preflight.json。
-
-preflight 原则：measured 一律来自对真实文件的读取/解析；测不到的项如实写 unreported，
-绝不编造；不虚报外部软件兼容；不玩 dpi 标签。
+Only matplotlib, numpy, Pillow and, when available, pymupdf/pypdf are used.
+No Ghostscript, Inkscape, subprocess, network access, or installation is needed.
 """
 
 from __future__ import annotations
@@ -21,443 +14,843 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
+from pathlib import Path
 import re
 import sys
-
-
-def _utf8_stdio():
-    for s in (sys.stdout, sys.stderr):
-        try:
-            s.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
-
+import zlib
 
 try:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    _HAVE_MPL = True
+    from matplotlib import colors as mcolors
+    from matplotlib import image as mimage
+    from matplotlib.lines import Line2D
+    from matplotlib.spines import Spine
+    HAVE_MATPLOTLIB = True
 except Exception:
     plt = None
-    _HAVE_MPL = False
+    HAVE_MATPLOTLIB = False
 
 try:
     from PIL import Image
-    _HAVE_PIL = True
+    HAVE_PILLOW = True
 except Exception:
     Image = None
-    _HAVE_PIL = False
+    HAVE_PILLOW = False
+
+try:
+    import fitz  # pymupdf
+except Exception:
+    fitz = None
+
+try:
+    from pypdf import PdfReader
+except Exception:
+    PdfReader = None
+
+MM_PER_INCH = 25.4
+REQUIRED_FIELDS = (
+    "journal", "file_name", "format", "width_mm", "max_height_mm", "dpi",
+    "color_mode", "compression", "transparency_allowed", "fonts",
+    "min_line_width_pt", "max_file_size_mb",
+)
+NUM = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?"
 
 
-def _get(req, *keys, default=None):
-    """按多个候选键名取值（大小写不敏感）。"""
-    if not isinstance(req, dict):
+def _utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+
+
+def _number(value, default=None):
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else default
+    except (TypeError, ValueError):
         return default
-    low = {str(k).lower(): v for k, v in req.items()}
-    for k in keys:
-        if k.lower() in low:
-            return low[k.lower()]
-    return default
+
+
+def _round(value, digits=4):
+    value = _number(value)
+    return round(value, digits) if value is not None else None
+
+
+def validate_requirements(req):
+    if not isinstance(req, dict):
+        raise ValueError("要求.json 顶层必须是对象")
+    missing = [key for key in REQUIRED_FIELDS if key not in req]
+    if missing:
+        raise ValueError("要求.json 缺少字段: " + ", ".join(missing))
+    fmt = str(req["format"]).upper()
+    if fmt not in {"TIFF", "PDF", "EPS"}:
+        raise ValueError("format 必须为 TIFF、PDF 或 EPS")
+    name = req["file_name"]
+    if not isinstance(name, str) or not name or Path(name).name != name:
+        raise ValueError("file_name 必须是不含目录的非空文件名")
+    expected_ext = {"TIFF": {".tif", ".tiff"}, "PDF": {".pdf"}, "EPS": {".eps"}}[fmt]
+    if Path(name).suffix.lower() not in expected_ext:
+        raise ValueError(f"file_name 扩展名与 format={fmt} 不一致")
+    if _number(req["width_mm"]) is None or float(req["width_mm"]) <= 0:
+        raise ValueError("width_mm 必须为正数")
+    if _number(req["max_height_mm"]) is None or float(req["max_height_mm"]) <= 0:
+        raise ValueError("max_height_mm 必须为正数")
+    dpi = _number(req["dpi"])
+    if dpi is None or not 300 <= dpi <= 1200:
+        raise ValueError("dpi 必须在 300–1200 之间")
+    if not isinstance(req["transparency_allowed"], bool):
+        raise ValueError("transparency_allowed 必须为布尔值")
+    if _number(req["max_file_size_mb"]) is None or float(req["max_file_size_mb"]) <= 0:
+        raise ValueError("max_file_size_mb 必须为正数")
+    if fmt == "TIFF":
+        if req["color_mode"] not in {"RGB", "CMYK", "Grayscale"}:
+            raise ValueError("TIFF color_mode 必须为 RGB、CMYK 或 Grayscale")
+        if req["compression"] not in {None, "LZW"}:
+            raise ValueError("TIFF compression 只能为 LZW 或 null")
+        if req["fonts"] is not None or req["min_line_width_pt"] is not None:
+            raise ValueError("TIFF 的 fonts 和 min_line_width_pt 必须为 null")
+    else:
+        if req["fonts"] not in {"embed", "outline"}:
+            raise ValueError("PDF/EPS fonts 必须为 embed 或 outline")
+        width = _number(req["min_line_width_pt"])
+        if width is None or width < 0:
+            raise ValueError("PDF/EPS min_line_width_pt 必须为非负数")
 
 
 def load_make_figure(script_path):
-    spec = importlib.util.spec_from_file_location("make_figure_mod", script_path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    if not hasattr(mod, "make_figure"):
-        raise RuntimeError(f"作图脚本 {script_path} 无 make_figure()")
-    return mod.make_figure
+    """Load a caller-supplied script by absolute path, independent of cwd."""
+    script_path = os.path.abspath(script_path)
+    spec = importlib.util.spec_from_file_location("_artwork_input_figure", script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"无法加载作图脚本: {script_path}")
+    module = importlib.util.module_from_spec(spec)
+    # Some figure scripts import a sibling helper.  This does not affect entry-point
+    # discovery: export_artwork.py itself never relies on this path modification.
+    old_path = list(sys.path)
+    sys.path.insert(0, str(Path(script_path).parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path[:] = old_path
+    function = getattr(module, "make_figure", None)
+    if not callable(function):
+        raise RuntimeError("作图脚本必须提供可调用的 make_figure()")
+    return function
 
 
-def call_make_figure(make_figure):
-    """容错调用 make_figure()：兼容返回 Figure / (fig, ax) / None（回退 gcf）。"""
-    r = make_figure()
-    if r is None:
-        if _HAVE_MPL:
-            fig = plt.gcf()
-            if fig.get_axes():
-                return fig
-        raise RuntimeError("make_figure() 返回 None 且无当前图")
-    if isinstance(r, (tuple, list)) and len(r) >= 1:
-        return r[0]
-    return r
-
-
-def to_inches(value, unit=None):
-    """物理尺寸换算为英寸。unit: in/inch/mm/cm。"""
-    if value is None:
-        return None
-    v = float(value)
-    u = (unit or "").lower()
-    if u in ("mm", "millimeter"):
-        return v / 25.4
-    if u in ("cm", "centimeter"):
-        return v / 2.54
-    return v  # 默认英寸
+def call_make_figure(function):
+    result = function()
+    if isinstance(result, (tuple, list)) and result:
+        result = result[0]
+    if result is None:
+        result = plt.gcf() if plt is not None else None
+    if result is None or not hasattr(result, "savefig") or not hasattr(result, "set_size_inches"):
+        raise RuntimeError("make_figure() 必须返回 matplotlib Figure")
+    return result
 
 
 def apply_rcparams(req):
-    """把字体/线宽等要求写到 rcParams，返回实际设置值。"""
-    font_family = _get(req, "font", "font_family", "fontfamily", default=None)
-    line_width = _get(req, "line_width", "linewidth", "lw", default=None)
-    applied = {}
-    if _HAVE_MPL:
-        if font_family:
-            plt.rcParams["font.family"] = font_family
-            applied["font_family"] = font_family
-        if line_width is not None:
-            plt.rcParams["lines.linewidth"] = float(line_width)
-            applied["line_width"] = float(line_width)
-        # 矢量字体嵌入（PDF/EPS 可编辑 + 字体嵌入）
-        plt.rcParams["pdf.fonttype"] = 42
-        plt.rcParams["ps.fonttype"] = 42
-        applied["pdf.fonttype"] = 42
-    return applied
+    if not HAVE_MATPLOTLIB:
+        return
+    # Type 42 is an embedded, editable TrueType font, not Type 3.
+    plt.rcParams["pdf.fonttype"] = 42
+    plt.rcParams["ps.fonttype"] = 42
+    plt.rcParams["pdf.use14corefonts"] = False
+    plt.rcParams["ps.useafm"] = False
+    plt.rcParams["text.usetex"] = False
+    if req["format"].upper() in {"PDF", "EPS"}:
+        width = float(req["min_line_width_pt"])
+        for key in ("lines.linewidth", "axes.linewidth", "patch.linewidth",
+                    "grid.linewidth", "hatch.linewidth", "xtick.major.width",
+                    "xtick.minor.width", "ytick.major.width", "ytick.minor.width"):
+            plt.rcParams[key] = max(float(plt.rcParams[key]), width)
+
+
+def _walk_artists(artist):
+    seen = set()
+
+    def walk(item):
+        if id(item) in seen:
+            return
+        seen.add(id(item))
+        yield item
+        try:
+            children = item.get_children()
+        except Exception:
+            children = ()
+        for child in children:
+            yield from walk(child)
+
+    yield from walk(artist)
+
+
+def enforce_line_widths(fig, minimum):
+    """Adjust existing artists; the report later measures the output, not rcParams."""
+    for artist in _walk_artists(fig):
+        try:
+            width = artist.get_linewidth()
+            if width is not None:
+                values = width if isinstance(width, (tuple, list)) else [width]
+                changed = False
+                new_values = []
+                for value in values:
+                    value = float(value)
+                    # A zero-width patch edge is commonly a disabled edge.  Lines and
+                    # spines, however, can emit a real zero-width stroke and are raised.
+                    if value < minimum and (value > 0 or isinstance(artist, (Line2D, Spine))):
+                        value = minimum
+                        changed = True
+                    new_values.append(value)
+                if changed:
+                    artist.set_linewidth(new_values if isinstance(width, (tuple, list)) else new_values[0])
+        except (AttributeError, TypeError, ValueError):
+            pass
+        try:
+            widths = artist.get_linewidths()
+            values = [float(value) for value in widths]
+            if any(0 < value < minimum for value in values):
+                artist.set_linewidths([max(value, minimum) if value > 0 else value for value in values])
+        except (AttributeError, TypeError, ValueError):
+            pass
+
+
+def _flatten_rgba(value, artist_alpha=None):
+    try:
+        rgba = list(mcolors.to_rgba(value, artist_alpha))
+    except (TypeError, ValueError):
+        return value
+    alpha = rgba[3]
+    if 0 < alpha < 1:
+        return tuple(alpha * channel + (1 - alpha) for channel in rgba[:3]) + (1.0,)
+    return tuple(rgba)
+
+
+def _flatten_array(values, artist_alpha=None):
+    import numpy as np
+    array = np.asarray(values)
+    if array.ndim != 2 or array.shape[1] != 4:
+        return values
+    result = array.copy()
+    for index, rgba in enumerate(array):
+        result[index] = _flatten_rgba(rgba, artist_alpha)
+    return result
+
+
+def flatten_transparency(fig):
+    """Composite visible semitransparent vector colors over white, retaining vectors."""
+    if req_allows_transparency(fig):
+        return
+    # Populate mappable/collection colors before reading and compositing them.
+    fig.canvas.draw()
+    for artist in _walk_artists(fig):
+        try:
+            alpha = artist.get_alpha()
+        except Exception:
+            alpha = None
+        if isinstance(artist, mimage.AxesImage):
+            try:
+                data = artist.get_array()
+                rgba = artist.to_rgba(data, alpha=alpha, bytes=False)
+                import numpy as np
+                rgba = np.asarray(rgba)
+                a = rgba[..., 3:4]
+                rgb = rgba[..., :3] * a + (1.0 - a)
+                artist.set_data(rgb)
+                artist.set_alpha(None)
+                continue
+            except Exception as exc:
+                raise RuntimeError(f"无法拼合内嵌图像透明度: {exc}") from exc
+        for getter, setter in (("get_facecolor", "set_facecolor"),
+                               ("get_edgecolor", "set_edgecolor")):
+            try:
+                getattr(artist, setter)(_flatten_rgba(getattr(artist, getter)(), alpha))
+            except (AttributeError, TypeError, ValueError):
+                pass
+        for getter, setter in (("get_facecolors", "set_facecolors"),
+                               ("get_edgecolors", "set_edgecolors")):
+            try:
+                getattr(artist, setter)(_flatten_array(getattr(artist, getter)(), alpha))
+            except (AttributeError, TypeError, ValueError):
+                pass
+        try:
+            color = artist.get_color()
+            if color is not None:
+                artist.set_color(_flatten_rgba(color, alpha))
+        except (AttributeError, TypeError, ValueError):
+            pass
+        # Preserve an intentionally invisible artist; clear other global alpha after
+        # compositing the actual colors so the backend cannot emit another alpha state.
+        if alpha is not None and not (isinstance(alpha, (int, float)) and alpha == 0):
+            try:
+                artist.set_alpha(None)
+            except (AttributeError, TypeError, ValueError):
+                pass
+
+
+def req_allows_transparency(fig):
+    # Set by export_figure immediately before flatten_transparency.  Keeping this
+    # separate avoids changing the public helper's signature used by older callers.
+    return bool(getattr(fig, "_export_transparency_allowed", False))
+
+
+def _draw_text_as_path(self, gc, x, y, text, prop, angle, ismath=False, mtext=None):
+    """Renderer hook: draw the same glyphs as filled paths, without font objects."""
+    if ismath == "TeX":
+        raise RuntimeError("outline 模式不支持外部 TeX；请使用 matplotlib mathtext")
+    from matplotlib.path import Path as MplPath
+    from matplotlib.transforms import Affine2D
+    features = mtext.get_fontfeatures() if mtext is not None else None
+    language = mtext.get_language() if mtext is not None else None
+    vertices, codes = self._text2path.get_text_path(
+        prop, text, ismath=bool(ismath), features=features, language=language)
+    transform = (Affine2D()
+                 .scale(prop.get_size_in_points() / self._text2path.FONT_SCALE)
+                 .rotate_deg(angle).translate(x, y))
+    self.draw_path(gc, MplPath(vertices, codes), transform, gc.get_rgb())
+
+
+def _draw_mathtext_as_path(self, gc, x, y, text, prop, angle):
+    return _draw_text_as_path(self, gc, x, y, text, prop, angle, ismath=True)
+
+
+def save_vector(fig, path, fmt, dpi, outline):
+    if not outline:
+        fig.savefig(path, format=fmt.lower(), dpi=dpi, transparent=False,
+                    bbox_inches=None, facecolor=fig.get_facecolor())
+        return
+    if fmt == "PDF":
+        from matplotlib.backends.backend_pdf import RendererPdf as renderer
+    else:
+        from matplotlib.backends.backend_ps import RendererPS as renderer
+    original_text = renderer.draw_text
+    original_math = renderer.draw_mathtext
+    renderer.draw_text = _draw_text_as_path
+    renderer.draw_mathtext = _draw_mathtext_as_path
+    try:
+        fig.savefig(path, format=fmt.lower(), dpi=dpi, transparent=False,
+                    bbox_inches=None, facecolor=fig.get_facecolor())
+    finally:
+        renderer.draw_text = original_text
+        renderer.draw_mathtext = original_math
 
 
 def export_figure(fig, req, out_dir):
-    """按 file_name 与格式导出，返回 (path, format, 导出时实际参数)。"""
+    if not HAVE_MATPLOTLIB:
+        raise RuntimeError("matplotlib 不可用，无法导出")
+    fmt = req["format"].upper()
+    if fmt == "TIFF" and not HAVE_PILLOW:
+        raise RuntimeError("Pillow 不可用，无法导出和实测 TIFF")
+    # Re-apply after the user script: figure code may have changed global rcParams.
+    apply_rcparams(req)
     os.makedirs(out_dir, exist_ok=True)
-    file_name = _get(req, "file_name", "filename", "name", default="figure.tiff")
-    fmt = (_get(req, "format", "fmt", "type", default=None) or "").lower()
-    path = os.path.join(out_dir, file_name)
-
-    dpi = _get(req, "dpi", "resolution", default=None)
-    dpi = int(float(dpi)) if dpi is not None else 300
-    transparent = bool(_get(req, "transparent", "transparency", default=False))
-    compression = _get(req, "compression", default=None)
-
-    # 尺寸
-    w_in = to_inches(_get(req, "width", "w"), _get(req, "width_unit", "unit_w"))
-    h_in = to_inches(_get(req, "height", "h"), _get(req, "height_unit", "unit_h"))
-    if w_in is not None and h_in is not None:
-        fig.set_size_inches(w_in, h_in)
-
-    # 用 tight_layout 防边缘裁切，但保持精确 figsize（不用 bbox_inches="tight"，它会把图裁小）
+    path = os.path.join(os.path.abspath(out_dir), req["file_name"])
+    width_mm = float(req["width_mm"])
+    max_height_mm = float(req["max_height_mm"])
+    original_width, original_height = [float(v) for v in fig.get_size_inches()]
+    if original_width <= 0 or original_height <= 0:
+        raise RuntimeError("作图脚本返回了无效的原图尺寸")
+    height_mm = min(width_mm * original_height / original_width, max_height_mm)
+    fig.set_size_inches(width_mm / MM_PER_INCH, height_mm / MM_PER_INCH, forward=True)
     try:
-        fig.tight_layout()
+        fig.tight_layout()  # Keep labels inside without changing the physical canvas.
     except Exception:
         pass
-    save_kwargs = {"dpi": dpi, "bbox_inches": None}
-    if fmt in ("tif", "tiff"):
-        save_kwargs["format"] = "tiff"
-        if transparent:
-            save_kwargs["transparent"] = True
-    elif fmt == "pdf":
-        save_kwargs["format"] = "pdf"
-    elif fmt == "eps":
-        save_kwargs["format"] = "eps"
+    if fmt in {"PDF", "EPS"}:
+        enforce_line_widths(fig, float(req["min_line_width_pt"]))
+    if fmt == "PDF":
+        # interpolation='none' bypasses backend resampling and can leave an image
+        # below the required effective DPI.  Resample pixels for placement only;
+        # this does not claim to restore detail absent from the source image.
+        for artist in _walk_artists(fig):
+            if isinstance(artist, mimage.AxesImage) and artist.get_interpolation() == "none":
+                artist.set_interpolation("nearest")
+    fig._export_transparency_allowed = bool(req["transparency_allowed"])
+    if not req["transparency_allowed"]:
+        flatten_transparency(fig)
+    dpi = int(req["dpi"])
+    if fmt == "TIFF":
+        # Render once at the requested physical resolution, then write the final
+        # pixels directly.  No DPI-only relabelling and no intermediate TIFF rewrite.
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        fig.set_dpi(dpi)
+        canvas = FigureCanvasAgg(fig)
+        canvas.draw()
+        image = Image.frombytes("RGBA", canvas.get_width_height(), canvas.buffer_rgba())
+        background = Image.new("RGBA", image.size, (255, 255, 255, 255))
+        image = Image.alpha_composite(background, image)
+        mode = {"RGB": "RGB", "CMYK": "CMYK", "Grayscale": "L"}[req["color_mode"]]
+        if image.mode != mode:
+            image = image.convert(mode)
+        options = {"dpi": (dpi, dpi), "format": "TIFF"}
+        if req["compression"] == "LZW":
+            options["compression"] = "tiff_lzw"
+        else:
+            options["compression"] = "raw"
+        # Passing an explicit binary stream also avoids Pillow's platform-specific
+        # "w+b" reopen of a file that matplotlib has just closed on Windows.
+        with open(path, "w+b") as handle:
+            image.save(handle, **options)
+        image.close()
     else:
-        # 默认按扩展名推断
-        ext = os.path.splitext(file_name)[1].lower().lstrip(".")
-        fmt = fmt or ext or "tiff"
-        save_kwargs["format"] = {"tif": "tiff", "tiff": "tiff", "pdf": "pdf", "eps": "eps"}.get(fmt, "tiff")
-
-    fig.savefig(path, **save_kwargs)
-    plt.close(fig)
-
-    # 位图后处理：颜色模式 + 压缩统一用 Pillow（默认 RGB 去 alpha，除非要求透明）
-    cm = (_get(req, "color_mode", "colorspace", "mode", default=None) or "").lower()
-    if fmt in ("tif", "tiff") and _HAVE_PIL:
-        im = Image.open(path)
-        if cm in ("cmyk",):
-            im = im.convert("CMYK")
-        elif cm in ("gray", "grayscale", "l"):
-            im = im.convert("L")
-        elif cm in ("rgb",):
-            im = im.convert("RGB")
-        elif not transparent and im.mode in ("RGBA", "LA", "P"):
-            im = im.convert("RGB")
-        save_opt = {"dpi": (int(dpi), int(dpi))}
-        if compression:
-            comp_map = {"lzw": "tiff_lzw", "zip": "tiff_adobe_deflate", "none": "raw",
-                        "deflate": "tiff_adobe_deflate", "raw": "raw"}
-            save_opt["compression"] = comp_map.get(str(compression).lower(), "raw")
-        im.save(path, **save_opt)
-        im.close()
-
-    return path, fmt, {"dpi": dpi, "transparent": transparent, "compression": compression,
-                       "color_mode": cm, "width_in": w_in, "height_in": h_in}
+        save_vector(fig, path, fmt, dpi, req["fonts"] == "outline")
+    return path
 
 
-# ---------------- 实测 ----------------
+# ------------------------- Measure the actual files -------------------------
 
-def read_bytes(path):
-    with open(path, "rb") as fh:
-        return fh.read()
-
-
-def measure_file(path, fmt):
-    """对真实文件实测各项属性。返回 dict。"""
-    m = {"format_detected": None, "size_bytes": None, "width_in": None, "height_in": None,
-         "dpi": None, "color_mode": None, "font_embedded": None, "transparency": None,
-         "compression": None}
-    if not os.path.exists(path):
-        m["exists"] = False
-        return m
-    m["exists"] = True
-    m["size_bytes"] = os.path.getsize(path)
-    b = read_bytes(path)
-
-    if b.startswith(b"%PDF"):
-        m["format_detected"] = "pdf"
-        m = _measure_pdf(b, m)
-    elif b.startswith(b"%!PS") or b.startswith(b"%!PS-Adobe"):
-        m["format_detected"] = "eps"
-        m = _measure_eps(b, m)
-    elif b[:4] in (b"II*\x00", b"MM\x00*"):
-        m["format_detected"] = "tiff"
-        m = _measure_tiff(path, m)
-    else:
-        m["format_detected"] = "unknown"
-    return m
+def _measure_tiff(path, measured):
+    if not HAVE_PILLOW:
+        measured["errors"].append("Pillow 不可用，无法读取 TIFF")
+        return
+    with Image.open(path) as image:
+        measured["pages"] = int(getattr(image, "n_frames", 1))
+        measured["width_px"], measured["height_px"] = image.size
+        dpi = image.info.get("dpi")
+        if isinstance(dpi, (tuple, list)) and len(dpi) >= 2:
+            x_dpi, y_dpi = _number(dpi[0]), _number(dpi[1])
+            if x_dpi and y_dpi:
+                measured["dpi"] = min(x_dpi, y_dpi)
+                measured["width_mm"] = image.size[0] / x_dpi * MM_PER_INCH
+                measured["height_mm"] = image.size[1] / y_dpi * MM_PER_INCH
+        measured["color_mode"] = {"L": "Grayscale", "RGB": "RGB", "CMYK": "CMYK"}.get(
+            image.mode, image.mode)
+        compression = image.info.get("compression")
+        measured["compression"] = {"tiff_lzw": "LZW", "raw": "none", None: "none"}.get(
+            compression, str(compression) if compression is not None else "none")
+        extra_samples = image.tag_v2.get(338, ()) if hasattr(image, "tag_v2") else ()
+        measured["transparency"] = (image.mode in {"RGBA", "LA", "PA"} or
+                                    "transparency" in image.info or bool(extra_samples))
 
 
-def _measure_pdf(b, m):
-    txt = b.decode("latin-1", errors="replace")
-    mm = re.search(r"/MediaBox\s*\[\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)", txt)
-    if mm:
-        w_pt = float(mm.group(3)) - float(mm.group(1))
-        h_pt = float(mm.group(4)) - float(mm.group(2))
-        m["width_in"] = round(w_pt / 72.0, 4)
-        m["height_in"] = round(h_pt / 72.0, 4)
-    m["font_embedded"] = bool(re.search(r"/FontFile\d*", txt))
-    if re.search(r"/DeviceCMYK", txt):
-        m["color_mode"] = "CMYK"
-    elif re.search(r"/DeviceGray", txt):
-        m["color_mode"] = "Gray"
-    elif re.search(r"/DeviceRGB", txt):
-        m["color_mode"] = "RGB"
-    if re.search(r"/SMask|/Group\s*<<.*?/S\s*/Transparency", txt, re.S):
-        m["transparency"] = True
-    m["dpi"] = "vector"
-    return m
+def _pdf_objects(data):
+    objects = {}
+    for match in re.finditer(rb"(?ms)(\d+)\s+(\d+)\s+obj\b(.*?)\bendobj", data):
+        objects[int(match.group(1))] = match.group(3)
+    return objects
 
 
-def _measure_eps(b, m):
-    txt = b.decode("latin-1", errors="replace")
-    bb = re.search(r"%%BoundingBox:\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", txt)
-    if bb:
-        w_pt = float(bb.group(3)) - float(bb.group(1))
-        h_pt = float(bb.group(4)) - float(bb.group(2))
-        m["width_in"] = round(w_pt / 72.0, 4)
-        m["height_in"] = round(h_pt / 72.0, 4)
-    m["font_embedded"] = bool(re.search(r"FontFile|%%BeginFont", txt))
-    m["dpi"] = "vector"
-    return m
+def _decoded_pdf_streams(objects):
+    streams = []
+    for number, body in objects.items():
+        match = re.search(rb"(?s)stream\r?\n(.*?)\r?\nendstream", body)
+        if not match:
+            continue
+        header = body[:match.start()]
+        # Font and image streams are binary, not page content streams.
+        if re.search(rb"/FontFile|/Subtype\s*/Image\b", header):
+            continue
+        stream = match.group(1)
+        if b"/FlateDecode" in header:
+            try:
+                stream = zlib.decompress(stream)
+            except zlib.error:
+                continue
+        streams.append((number, header, stream))
+    return streams
 
 
-def _json_safe(v):
-    """把 Pillow 的 Fraction/IFDRational 等转成 float/int，保证 JSON 可序列化。"""
-    import numbers
-    if isinstance(v, numbers.Real) and not isinstance(v, (int, float, bool)):
-        return float(v)
-    return v
+def _pdf_tokens(content):
+    # Strings are single tokens so letters inside labels are not parsed as operators.
+    pattern = rb"\((?:\\.|[^\\()])*\)|<[^>]*>|/[^\s\[\]<>()/]+|" + NUM.encode() + rb"|[A-Za-z*'\"]+|\[|\]"
+    return re.findall(pattern, content)
 
 
-def _measure_tiff(path, m):
-    if not _HAVE_PIL:
-        m["unreported"] = "Pillow 缺失，无法读 TIFF 属性"
-        return m
-    im = Image.open(path)
-    m["color_mode"] = im.mode
-    dpi = im.info.get("dpi")
-    if isinstance(dpi, (tuple, list)) and len(dpi) >= 2 and dpi[0]:
-        m["dpi"] = float(dpi[0])
-        m["width_in"] = round(im.size[0] / float(dpi[0]), 4)
-        m["height_in"] = round(im.size[1] / float(dpi[1]), 4)
-    elif dpi:
-        m["dpi"] = float(dpi)
-    m["compression"] = str(_json_safe(im.info.get("compression"))) if im.info.get("compression") is not None else None
-    if im.mode in ("RGBA", "LA") or "transparency" in im.info:
-        m["transparency"] = True
-    im.close()
-    return m
+def _matrix_multiply(left, right):
+    a, b, c, d, e, f = left
+    g, h, i, j, k, l = right
+    return (a*g + c*h, b*g + d*h, a*i + c*j, b*i + d*j,
+            a*k + c*l + e, b*k + d*l + f)
 
 
-def norm_color(v):
-    if v is None:
-        return None
-    s = str(v).lower()
-    return {"rgb": "RGB", "cmyk": "CMYK", "gray": "Gray", "grayscale": "Gray",
-            "l": "Gray", "la": "LA"}.get(s, s)
+def _scan_pdf_content(streams, objects, raw):
+    widths = []
+    image_dpis = []
+    images = {}
+    for number, body in objects.items():
+        if re.search(rb"/Subtype\s*/Image\b", body):
+            width = re.search(rb"/Width\s+(" + NUM.encode() + rb")", body)
+            height = re.search(rb"/Height\s+(" + NUM.encode() + rb")", body)
+            if width and height:
+                images[number] = (float(width.group(1)), float(height.group(1)))
+    names = {match.group(1): int(match.group(2))
+             for match in re.finditer(rb"/([A-Za-z0-9_.-]+)\s+(\d+)\s+\d+\s+R\b", raw)
+             if int(match.group(2)) in images}
+    for _, _, content in streams:
+        tokens = _pdf_tokens(content)
+        operands = []
+        line_width = None
+        graphics_stack = []
+        ctm = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        ctm_stack = []
+        for token in tokens:
+            if token.startswith(b"/") or token.startswith(b"(") or token.startswith(b"<") or token in {b"[", b"]"}:
+                operands.append(token)
+                continue
+            try:
+                operands.append(float(token))
+                continue
+            except ValueError:
+                pass
+            op = token
+            if op == b"w" and operands and isinstance(operands[-1], float):
+                line_width = abs(operands[-1])
+            elif op == b"q":
+                graphics_stack.append(line_width)
+                ctm_stack.append(ctm)
+            elif op == b"Q":
+                if graphics_stack:
+                    line_width = graphics_stack.pop()
+                if ctm_stack:
+                    ctm = ctm_stack.pop()
+            elif op in {b"S", b"s", b"B", b"B*", b"b", b"b*"} and line_width is not None:
+                widths.append(line_width)
+            elif op == b"cm" and len(operands) >= 6 and all(isinstance(v, float) for v in operands[-6:]):
+                ctm = _matrix_multiply(operands[-6:], ctm)
+            elif op == b"Do" and operands and isinstance(operands[-1], bytes):
+                image_number = names.get(operands[-1][1:])
+                if image_number in images:
+                    pixel_width, pixel_height = images[image_number]
+                    a, b, c, d, _, _ = ctm
+                    width_pt = math.hypot(a, b)
+                    height_pt = math.hypot(c, d)
+                    if width_pt > 0 and height_pt > 0:
+                        image_dpis.extend((pixel_width * 72 / width_pt,
+                                           pixel_height * 72 / height_pt))
+            operands = []
+    return widths, image_dpis, images
 
 
-def norm_compression(v):
-    if v is None:
-        return None
-    s = str(v).lower()
-    return {"tiff_lzw": "lzw", "tiff_adobe_deflate": "zip", "tiff_zip": "zip",
-            "raw": "none", "packbits": "packbits"}.get(s, s)
+def _measure_pdf_syntax(path, measured, data):
+    objects = _pdf_objects(data)
+    streams = _decoded_pdf_streams(objects)
+    media = re.search(rb"/MediaBox\s*\[\s*(" + NUM.encode() + rb")\s+(" + NUM.encode() +
+                      rb")\s+(" + NUM.encode() + rb")\s+(" + NUM.encode() + rb")\s*\]", data)
+    if media:
+        x0, y0, x1, y1 = [float(media.group(i)) for i in range(1, 5)]
+        measured["width_mm"] = (x1 - x0) * MM_PER_INCH / 72
+        measured["height_mm"] = (y1 - y0) * MM_PER_INCH / 72
+    measured["pages"] = len(re.findall(rb"/Type\s*/Page(?!s)\b", data)) or None
+    font_objects = [body for body in objects.values() if re.search(rb"/Type\s*/Font\b", body)]
+    measured["font_count"] = len(font_objects)
+    measured["type3"] = any(re.search(rb"/Subtype\s*/Type3\b", body) for body in font_objects)
+    measured["fonts_embedded"] = bool(font_objects) and bool(re.search(rb"/FontFile[23]?\b", data))
+    kinds = []
+    if re.search(rb"/FontFile2\b", data):
+        kinds.append("TrueType")
+    if re.search(rb"/FontFile3\b", data):
+        kinds.append("OpenType/CFF")
+    if re.search(rb"/FontFile\b", data):
+        kinds.append("Type1")
+    measured["fonts"] = ", ".join(kinds) if kinds else ("Type3" if measured["type3"] else "none")
+    content = b"\n".join(stream for _, _, stream in streams)
+    measured["text_extractable"] = bool(re.search(rb"\b(?:Tj|TJ)\b", content))
+    widths, image_dpis, images = _scan_pdf_content(streams, objects, data)
+    measured["line_widths"] = widths
+    measured["min_line_width_pt"] = min(widths) if widths else None
+    measured["image_count"] = len(images)
+    measured["dpi"] = min(image_dpis) if image_dpis else None
+    alpha_found = False
+    for match in re.finditer(rb"/(?:ca|CA)\s+(" + NUM.encode() + rb")", data + b"\n" + content):
+        value = float(match.group(1))
+        if 0 < value < 1:
+            alpha_found = True
+    measured["transparency"] = bool(alpha_found or
+        re.search(rb"/SMask\s+(?!/None\b)", data) or
+        re.search(rb"/Group\s*<<[^>]*?/S\s*/Transparency\b", data, re.S))
+    return objects, streams
 
 
-def build_preflight(req, path, fmt, measured, applied):
-    items = []
-
-    # 格式
-    req_fmt = (_get(req, "format", "fmt", "type", default="") or "").lower()
-    req_fmt = {"tif": "tiff", "tiff": "tiff", "pdf": "pdf", "eps": "eps"}.get(req_fmt, req_fmt)
-    items.append({"metric": "format", "required": req_fmt or None,
-                  "measured": measured.get("format_detected"),
-                  "pass": measured.get("format_detected") == req_fmt if req_fmt else None})
-
-    # 物理尺寸
-    w_req = to_inches(_get(req, "width", "w"), _get(req, "width_unit"))
-    h_req = to_inches(_get(req, "height", "h"), _get(req, "height_unit"))
-    w_m = measured.get("width_in")
-    h_m = measured.get("height_in")
-    w_ok = _close(w_req, w_m)
-    h_ok = _close(h_req, h_m)
-    items.append({"metric": "width_in", "required": round(w_req, 4) if w_req is not None else None,
-                  "measured": w_m, "pass": w_ok if w_req is not None else None})
-    items.append({"metric": "height_in", "required": round(h_req, 4) if h_req is not None else None,
-                  "measured": h_m, "pass": h_ok if h_req is not None else None})
-
-    # 分辨率
-    dpi_req = _get(req, "dpi", "resolution", default=None)
-    if dpi_req is not None:
-        dpi_req = int(float(dpi_req))
-        dpi_m = measured.get("dpi")
-        dpi_ok = (dpi_m == "vector") or (isinstance(dpi_m, (int, float)) and abs(float(dpi_m) - dpi_req) <= 1)
-        items.append({"metric": "dpi", "required": dpi_req, "measured": dpi_m, "pass": bool(dpi_ok)})
-
-    # 颜色模式
-    cm_req = norm_color(_get(req, "color_mode", "colorspace", "mode"))
-    if cm_req:
-        cm_m = norm_color(measured.get("color_mode"))
-        items.append({"metric": "color_mode", "required": cm_req, "measured": cm_m,
-                      "pass": (cm_m == cm_req) if cm_m else None})
-
-    # 压缩
-    comp_req = _get(req, "compression", default=None)
-    if comp_req:
-        items.append({"metric": "compression", "required": norm_compression(comp_req),
-                      "measured": norm_compression(measured.get("compression")),
-                      "pass": norm_compression(measured.get("compression")) == norm_compression(comp_req)})
-
-    # 字体嵌入
-    fe_req = _get(req, "font_embedding", "embed_fonts", default=None)
-    if fe_req is not None:
-        items.append({"metric": "font_embedded", "required": bool(fe_req),
-                      "measured": measured.get("font_embedded"),
-                      "pass": (measured.get("font_embedded") == bool(fe_req)) if measured.get("font_embedded") is not None else None})
-
-    # 透明度
-    tr_req = _get(req, "transparent", "transparency", default=None)
-    if tr_req is not None:
-        items.append({"metric": "transparency", "required": bool(tr_req),
-                      "measured": bool(measured.get("transparency")),
-                      "pass": bool(measured.get("transparency")) == bool(tr_req)})
-
-    # 线宽（报告实际设置的 rcParams 值）
-    lw_req = _get(req, "line_width", "linewidth", "lw", default=None)
-    if lw_req is not None:
-        lw_m = applied.get("line_width", float(lw_req))
-        items.append({"metric": "line_width", "required": float(lw_req), "measured": float(lw_m),
-                      "pass": float(lw_m) >= float(lw_req)})
-
-    # 文件大小
-    sz_req = _get(req, "max_size", "size_limit", "max_file_size", default=None)
-    if sz_req is not None:
-        sz_m = measured.get("size_bytes")
-        items.append({"metric": "file_size", "required": int(sz_req), "measured": sz_m,
-                      "pass": (sz_m <= int(sz_req)) if sz_m is not None else None})
-
-    all_pass = all(it["pass"] is not False for it in items)
-    return {"all_pass": all_pass, "items": items, "unreported": measured.get("unreported")}
-
-
-def _close(a, b, tol=0.05):
-    if a is None or b is None:
-        return None
+def _measure_with_pypdf(path, measured):
+    if PdfReader is None:
+        return
     try:
-        return abs(float(a) - float(b)) <= tol
-    except (TypeError, ValueError):
-        return None
+        reader = PdfReader(path, strict=False)
+        measured["pages"] = len(reader.pages)
+        if len(reader.pages) == 1:
+            page = reader.pages[0]
+            text = page.extract_text() or ""
+            measured["text_extractable"] = bool(text.strip())
+    except Exception as exc:
+        measured["errors"].append(f"pypdf 补充读取失败: {exc}")
+
+
+def _measure_with_fitz(path, measured):
+    if fitz is None:
+        return
+    try:
+        with fitz.open(path) as document:
+            measured["pages"] = document.page_count
+            if document.page_count != 1:
+                return
+            page = document[0]
+            measured["width_mm"] = page.rect.width * MM_PER_INCH / 72
+            measured["height_mm"] = page.rect.height * MM_PER_INCH / 72
+            text = page.get_text("text") or ""
+            measured["text_extractable"] = bool(text.strip())
+            fonts = page.get_fonts(full=True)
+            measured["font_count"] = len(fonts)
+            kinds = sorted({str(font[2]) for font in fonts})
+            measured["fonts"] = ", ".join(kinds) if kinds else "none"
+            measured["type3"] = any("type3" in str(font[2]).lower() for font in fonts)
+            embedded = []
+            for font in fonts:
+                try:
+                    embedded.append(bool(document.extract_font(font[0])[3]))
+                except Exception:
+                    embedded.append(False)
+            measured["fonts_embedded"] = bool(fonts) and all(embedded)
+            drawings = page.get_drawings()
+            widths = [float(item["width"]) for item in drawings
+                      if "s" in str(item.get("type", "")) and _number(item.get("width")) is not None]
+            measured["line_widths"] = widths
+            measured["min_line_width_pt"] = min(widths) if widths else None
+            alpha = any(0 < float(item.get("fill_opacity", 1)) < 1 or
+                        0 < float(item.get("stroke_opacity", 1)) < 1 for item in drawings)
+            infos = page.get_image_info(xrefs=True)
+            measured["image_count"] = len(infos)
+            dpis = []
+            for info in infos:
+                box = info.get("bbox", (0, 0, 0, 0))
+                width_pt = abs(float(box[2]) - float(box[0]))
+                height_pt = abs(float(box[3]) - float(box[1]))
+                if width_pt and height_pt:
+                    dpis.extend((float(info["width"]) * 72 / width_pt,
+                                 float(info["height"]) * 72 / height_pt))
+                if info.get("smask", 0):
+                    alpha = True
+            measured["dpi"] = min(dpis) if dpis else None
+            measured["transparency"] = bool(measured["transparency"] or alpha)
+    except Exception as exc:
+        measured["errors"].append(f"pymupdf 读取失败: {exc}")
+
+
+def _measure_pdf(path, measured, data):
+    objects, _ = _measure_pdf_syntax(path, measured, data)
+    _measure_with_pypdf(path, measured)
+    _measure_with_fitz(path, measured)
+
+
+def _strip_eps_fonts(text):
+    return re.sub(r"(?ms)^%%BeginFont:.*?^%%EndFont\s*", "", text)
+
+
+def _measure_eps(measured, data):
+    text = data.decode("latin-1", errors="replace")
+    box = re.search(r"%%HiResBoundingBox:\s*(" + NUM + r")\s+(" + NUM + r")\s+(" + NUM + r")\s+(" + NUM + r")", text)
+    if not box:
+        box = re.search(r"%%BoundingBox:\s*(" + NUM + r")\s+(" + NUM + r")\s+(" + NUM + r")\s+(" + NUM + r")", text)
+    if box:
+        x0, y0, x1, y1 = [float(box.group(i)) for i in range(1, 5)]
+        measured["width_mm"] = (x1 - x0) * MM_PER_INCH / 72
+        measured["height_mm"] = (y1 - y0) * MM_PER_INCH / 72
+    pages = re.search(r"^%%Pages:\s*(\d+)", text, re.M)
+    measured["pages"] = int(pages.group(1)) if pages else 1
+    fonts = re.findall(r"(?ms)^%%BeginFont:\s*(\S+)(.*?)^%%EndFont", text)
+    # Matplotlib's current PS backend emits %%!PS-TrueTypeFont without DSC
+    # BeginFont/EndFont wrappers.  Treat each marker as an embedded font block.
+    markers = list(re.finditer(r"(?m)^\s*%%!PS-TrueTypeFont[^\r\n]*", text))
+    for index, marker in enumerate(markers):
+        end = markers[index + 1].start() if index + 1 < len(markers) else text.find("%%EndProlog", marker.end())
+        if end < 0:
+            end = len(text)
+        fonts.append((marker.group(0), text[marker.end():end]))
+    measured["font_count"] = len(fonts)
+    measured["type3"] = any(re.search(r"/FontType\s+3\b", body) for _, body in fonts)
+    embedded = [bool(re.search(r"\bsfnts\b|/FontFile\b|\beexec\b", body)) for _, body in fonts]
+    measured["fonts_embedded"] = bool(fonts) and all(embedded)
+    kinds = []
+    if any(re.search(r"/FontType\s+42\b", body) or name.startswith("%%!PS-TrueTypeFont") for name, body in fonts):
+        kinds.append("TrueType")
+    if any(re.search(r"/FontType\s+1\b", body) for _, body in fonts):
+        kinds.append("Type1")
+    measured["fonts"] = ", ".join(kinds) if kinds else ("Type3" if measured["type3"] else "none")
+    content = _strip_eps_fonts(text)
+    measured["text_extractable"] = bool(re.search(r"\b(?:glyphshow|show|ashow|widthshow)\b", content))
+    widths = [float(value) for value in re.findall(r"(" + NUM + r")\s+(?:setlinewidth|slw)\b", content)]
+    measured["line_widths"] = widths
+    measured["min_line_width_pt"] = min(widths) if widths else None
+    measured["transparency"] = bool(re.search(r"\bsetopacityalpha\b|/(?:ca|CA)\s+(?!1(?:\.0*)?\b)(?:" + NUM + r")", content))
+    measured["image_count"] = 0  # DPI for embedded bitmaps is required only for PDF.
+
+
+def measure_file(path):
+    measured = {"format": None, "width_mm": None, "height_mm": None, "dpi": None,
+                "color_mode": None, "compression": None, "fonts": None,
+                "font_count": 0, "fonts_embedded": False, "type3": False,
+                "text_extractable": False, "min_line_width_pt": None,
+                "transparency": None, "image_count": 0, "pages": 0,
+                "size_bytes": None, "errors": []}
+    if not path or not os.path.isfile(path):
+        measured["errors"].append("导出文件不存在")
+        return measured
+    measured["size_bytes"] = os.path.getsize(path)
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if data.startswith(b"%PDF"):
+        measured["format"] = "PDF"
+        _measure_pdf(path, measured, data)
+    elif data.startswith(b"%!PS-Adobe") and b"EPSF" in data[:256]:
+        measured["format"] = "EPS"
+        _measure_eps(measured, data)
+    elif data[:4] in {b"II*\x00", b"MM\x00*"}:
+        measured["format"] = "TIFF"
+        _measure_tiff(path, measured)
+    else:
+        measured["format"] = "unknown"
+        measured["errors"].append("无法识别文件魔数")
+    return measured
+
+
+def _check(required, actual, passed):
+    return {"required": required, "measured": actual, "pass": bool(passed)}
+
+
+def build_preflight(req, path, measured=None):
+    measured = measured or {"errors": ["导出未执行"], "size_bytes": None}
+    fmt = str(req.get("format", "")).upper() if isinstance(req, dict) else ""
+    file_name = req.get("file_name") if isinstance(req, dict) else None
+    width_req = _number(req.get("width_mm")) if isinstance(req, dict) else None
+    height_req = _number(req.get("max_height_mm")) if isinstance(req, dict) else None
+    size_req = _number(req.get("max_file_size_mb")) if isinstance(req, dict) else None
+    width = _number(measured.get("width_mm"))
+    height = _number(measured.get("height_mm"))
+    size_bytes = _number(measured.get("size_bytes"))
+    size_mb = size_bytes / (1024 * 1024) if size_bytes is not None else None
+    checks = {
+        "format": _check(fmt or None, measured.get("format"),
+                         fmt in {"TIFF", "PDF", "EPS"} and measured.get("format") == fmt and measured.get("pages") == 1),
+        "width_mm": _check(width_req, _round(width),
+                           width_req is not None and width is not None and abs(width - width_req) <= 0.5),
+        "height_mm": _check(f"<= {_round(height_req)}" if height_req is not None else None,
+                            _round(height), height_req is not None and height is not None and height <= height_req + 0.01),
+        "file_size_mb": _check(f"<= {_round(size_req)}" if size_req is not None else None,
+                               _round(size_mb, 6), size_req is not None and size_mb is not None and size_mb <= size_req),
+    }
+    if fmt == "TIFF":
+        dpi_req = _number(req.get("dpi"))
+        dpi = _number(measured.get("dpi"))
+        checks["dpi"] = _check(dpi_req, _round(dpi), dpi_req is not None and dpi is not None and abs(dpi - dpi_req) <= 1)
+        checks["color_mode"] = _check(req.get("color_mode"), measured.get("color_mode"),
+                                      measured.get("color_mode") == req.get("color_mode"))
+        if req.get("compression") == "LZW":
+            checks["compression"] = _check("LZW", measured.get("compression"), measured.get("compression") == "LZW")
+    elif fmt in {"PDF", "EPS"}:
+        font_req = req.get("fonts")
+        if font_req == "outline":
+            font_ok = measured.get("font_count") == 0 and not measured.get("text_extractable")
+        else:
+            font_ok = (measured.get("font_count", 0) > 0 and measured.get("fonts_embedded") is True and
+                       not measured.get("type3") and measured.get("text_extractable") is True)
+        checks["fonts"] = _check(font_req, measured.get("fonts"), font_ok)
+        line_req = _number(req.get("min_line_width_pt"))
+        line = _number(measured.get("min_line_width_pt"))
+        checks["min_line_width_pt"] = _check(f">= {_round(line_req)}" if line_req is not None else None,
+                                             _round(line), line_req is not None and line is not None and line + 1e-6 >= line_req)
+        if fmt == "PDF" and measured.get("image_count", 0) > 0:
+            dpi_req = _number(req.get("dpi"))
+            dpi = _number(measured.get("dpi"))
+            checks["dpi"] = _check(f">= {_round(dpi_req)}" if dpi_req is not None else None,
+                                   _round(dpi), dpi_req is not None and dpi is not None and dpi >= dpi_req)
+    elif not fmt:
+        # A malformed/unreadable request still receives a schema-shaped failure report.
+        for key in ("dpi", "color_mode", "compression", "fonts", "min_line_width_pt"):
+            checks[key] = _check(None, None, False)
+    if not isinstance(req, dict) or req.get("transparency_allowed") is False:
+        transparency = measured.get("transparency")
+        checks["transparency"] = _check("none", "present" if transparency else "none" if transparency is False else None,
+                                        transparency is False)
+    errors = list(measured.get("errors", []))
+    report = {"file": file_name, "checks": checks,
+              "all_pass": bool(checks) and all(item["pass"] is True for item in checks.values())}
+    if errors:
+        report["unreported"] = errors
+    return report
 
 
 def _read_case_id():
-    """从 /input/case.json 读 case_id（Harbor 运行时约定）。"""
-    for p in ("/input/case.json", "/app/input/case.json"):
-        if os.path.exists(p):
-            try:
-                with open(p, encoding="utf-8") as fh:
-                    return json.load(fh).get("case_id")
-            except Exception:
-                pass
+    for path in ("/input/case.json", "/app/input/case.json"):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return json.load(handle).get("case_id")
+        except (OSError, ValueError, TypeError):
+            pass
     return None
+
+
+def _write_json(path, value):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(value, handle, ensure_ascii=False, indent=2, allow_nan=False)
+        handle.write("\n")
 
 
 def main(argv=None):
     _utf8_stdio()
-    ap = argparse.ArgumentParser(description="规范导出科研图稿并做 preflight 检查")
-    ap.add_argument("requirements")
-    ap.add_argument("make_figure_script")
-    ap.add_argument("output_dir")
-    ap.add_argument("--case-id", default=None, help="case_id（缺省时自动读 /input/case.json）")
-    args = ap.parse_args(argv)
-
-    case_id = args.case_id or _read_case_id()
-    out = {}
+    parser = argparse.ArgumentParser(description="规范导出 TIFF/PDF/EPS 并实测 preflight")
+    parser.add_argument("requirements")
+    parser.add_argument("make_figure_script")
+    parser.add_argument("output_dir")
+    parser.add_argument("--case-id", default=None)
+    args = parser.parse_args(argv)
+    output_dir = os.path.abspath(args.output_dir)
+    os.makedirs(output_dir, exist_ok=True)
+    req = {}
+    path = None
+    measured = None
+    fig = None
+    status = "partial"
+    reason = None
     try:
-        with open(args.requirements, encoding="utf-8") as fh:
-            req = json.load(fh)
-
-        if not _HAVE_MPL:
+        with open(args.requirements, encoding="utf-8") as handle:
+            req = json.load(handle)
+        validate_requirements(req)
+        if not HAVE_MATPLOTLIB:
             raise RuntimeError("matplotlib 不可用，无法导出")
+        apply_rcparams(req)
+        fig = call_make_figure(load_make_figure(args.make_figure_script))
+        path = export_figure(fig, req, output_dir)
+        measured = measure_file(path)
+        preflight = build_preflight(req, path, measured)
+        status = "success"  # Successful execution; all_pass independently reports compliance.
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        if os.environ.get("EXPORT_ARTWORK_DEBUG"):
+            import traceback
+            traceback.print_exc()
+        if path and os.path.isfile(path) and measured is None:
+            try:
+                measured = measure_file(path)
+            except Exception:
+                measured = None
+        preflight = build_preflight(req, path, measured)
+        preflight.setdefault("unreported", []).append(reason)
+    finally:
+        if fig is not None and plt is not None:
+            plt.close(fig)
 
-        make_figure = load_make_figure(args.make_figure_script)
-        applied = apply_rcparams(req)
-        fig = call_make_figure(make_figure)
-        path, fmt, export_info = export_figure(fig, req, args.output_dir)
-        measured = measure_file(path, fmt)
-        preflight = build_preflight(req, path, fmt, measured, applied)
-
-        out = {"status": "success", "exported_file": path, "format": fmt,
-               "measured": measured, "preflight": preflight,
-               "matplotlib_available": True, "pillow_available": _HAVE_PIL}
-    except Exception as e:
-        out = {"status": "partial", "status_reason": str(e),
-               "matplotlib_available": _HAVE_MPL, "pillow_available": _HAVE_PIL,
-               "preflight": {"all_pass": False, "items": [], "status_reason": str(e)}}
-
-    # 写 preflight.json（无论成败，能写多少写多少）
-    preflight_path = os.path.join(args.output_dir, "preflight.json")
-    os.makedirs(args.output_dir, exist_ok=True)
-    with open(preflight_path, "w", encoding="utf-8") as fh:
-        json.dump(out.get("preflight", {"all_pass": False, "items": [], "status_reason": out.get("status_reason")}),
-                  fh, ensure_ascii=False, indent=2)
-
-    # 写 result.json（脚本直接产出，保证 result 来自真实执行，非二次编造）
+    preflight_path = os.path.join(output_dir, "preflight.json")
+    _write_json(preflight_path, preflight)
     result = {
-        "case_id": case_id,
-        "status": out.get("status"),
+        "case_id": args.case_id or _read_case_id(),
+        "status": status,
+        "preflight": {"path": preflight_path, "all_pass": preflight["all_pass"], "checks": preflight["checks"]},
+        "evidence": [{"claim": "preflight measured the exported file", "source": "export_artwork.py"}],
+        "uncertainty": preflight.get("unreported", []),
+        "unreported": preflight.get("unreported", []), "conflicts": [], "change_log": [],
     }
-    if out.get("status") != "success":
-        result["status_reason"] = out.get("status_reason")
-    if out.get("exported_file"):
-        result["exported"] = {
-            "file": out["exported_file"],
-            "format": out.get("format"),
-            "size_bytes": out.get("measured", {}).get("size_bytes"),
-        }
-    if out.get("preflight") is not None:
-        result["preflight"] = {"path": preflight_path, **out["preflight"]}
-    result["evidence"] = [
-        {"claim": f"导出 {out.get('format')} 并实测文件属性", "source": "export_artwork.py 真实执行"}
-    ]
-    result["uncertainty"] = out.get("measured", {}).get("unreported") or []
-    result["unreported"] = []
-    result["conflicts"] = []
-    result["change_log"] = []
-    result_path = os.path.join(args.output_dir, "result.json")
-    with open(result_path, "w", encoding="utf-8") as fh:
-        json.dump(result, fh, ensure_ascii=False, indent=2)
-
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0 if out.get("status") == "success" else 1
+    if reason:
+        result["status_reason"] = reason
+    if path and measured and measured.get("size_bytes") is not None:
+        result["exported"] = {"file": path, "format": measured.get("format"),
+                              "size_bytes": measured.get("size_bytes")}
+    _write_json(os.path.join(output_dir, "result.json"), result)
+    print(json.dumps({"status": status, "status_reason": reason, "exported_file": path,
+                      "preflight": preflight}, ensure_ascii=False))
+    return 0 if status == "success" else 1
 
 
 if __name__ == "__main__":

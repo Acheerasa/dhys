@@ -1,0 +1,18 @@
+{
+  "field_rules": {
+    "conc": {
+      "data_type": "numeric",
+      "target_unit": "mg",
+      "missing_sentinels": [9999],
+      "value_range": [0, 2500]
+    },
+    "note": {
+      "data_type": "text"
+    }
+  },
+  "dedup": {
+    "keys": ["sample_id"],
+    "keep": "first",
+    "normalize": false
+  }
+}

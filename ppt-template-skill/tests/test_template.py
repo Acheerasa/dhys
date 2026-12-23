@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """无第三方依赖的确定性测试；PPTX 集成测试需要运行时 python-pptx。"""
 
-import base64
 import contextlib
 import importlib.util
 import io
@@ -12,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 import zipfile
+import zlib
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "template.py"
@@ -20,8 +20,15 @@ template = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(template)
 
 
-PNG_1X1 = base64.b64decode(
-    b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9WlS8AAAAASUVORK5CYII="
+def png_chunk(kind, payload):
+    return len(payload).to_bytes(4, "big") + kind + payload + (zlib.crc32(kind + payload) & 0xFFFFFFFF).to_bytes(4, "big")
+
+
+PNG_1X1 = (
+    b"\x89PNG\r\n\x1a\n"
+    + png_chunk(b"IHDR", (1).to_bytes(4, "big") + (1).to_bytes(4, "big") + b"\x08\x06\x00\x00\x00")
+    + png_chunk(b"IDAT", zlib.compress(b"\x00\xff\xff\xff\xff"))
+    + png_chunk(b"IEND", b"")
 )
 
 
@@ -124,6 +131,17 @@ class FakeTableShape:
 
     def __init__(self, cells, box):
         self.table = FakeTable(cells)
+        self.left, self.top, self.width, self.height = box
+
+
+class FakePictureShape:
+    shape_type = 13
+    shape_id = 3
+    name = "Picture"
+    has_table = False
+    has_text_frame = False
+
+    def __init__(self, box):
         self.left, self.top, self.width, self.height = box
 
 
@@ -266,6 +284,35 @@ class TableAndGeometryTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(any("严重越界" in problem for problem in result["problems"]))
         self.assertEqual(result["shape_bounds"]["scope"].split("；")[0], "仅逐页 slide.shapes 顶层 shape")
+
+    def test_table_picture_overlap_check_ignores_grid_and_rounding(self):
+        table = FakeTableShape([["x"]], [0, 0, 100000, 100000])
+        separate = FakePictureShape([100000, 0, 100000, 100000])
+        self.assertEqual(template._table_picture_overlap_issues([table, separate]), [])
+        rounding = FakePictureShape([100000 - template.CONTENT_OVERLAP_TOLERANCE_EMU, 0, 100000, 100000])
+        self.assertEqual(template._table_picture_overlap_issues([table, rounding]), [])
+        overlap = FakePictureShape([50000, 50000, 100000, 100000])
+        issues = template._table_picture_overlap_issues([table, overlap])
+        self.assertEqual(len(issues), 1)
+        self.assertIn("重叠", issues[0])
+
+    def test_overlap_gate_is_limited_to_generated_page_expectations(self):
+        table = FakeTableShape([["x"]], [0, 0, 100000, 100000])
+        picture = FakePictureShape([50000, 50000, 100000, 100000])
+        slide = FakeSlide(FakeShapes([table, picture]))
+        inventory = template._slide_actual(slide, 1)
+        self.assertFalse(any("重叠" in issue for issue in inventory["issues"]))
+        generated = template._slide_actual(slide, 1, {"images": [], "tables": []})
+        self.assertTrue(any("重叠" in issue for issue in generated["issues"]))
+
+    def test_explicit_slide_count_is_not_overridden_by_expectations(self):
+        slide = FakeSlide(FakeShapes())
+        with tempfile.TemporaryDirectory() as root:
+            fixture = write_minimal_pptx(Path(root) / "valid.pptx")
+            with mock.patch.object(template, "_require_pptx", return_value=(lambda path: FakePresentation(slide), None)):
+                result = template.verify_pptx(fixture, expected_slides=[{}], expected_slide_count=2)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("显式预期 2" in problem for problem in result["problems"]))
 
 
 class FinalizeTests(unittest.TestCase):
@@ -441,6 +488,92 @@ class FinalizeTests(unittest.TestCase):
             self.assertIn("不可识别", result["status_reason"])
 
 
+class ExecutePipelineTests(unittest.TestCase):
+    def make_inputs(self, root):
+        root = Path(root)
+        write_minimal_pptx(root / "deck.pptx")
+        (root / "source.pptx").write_text("source", encoding="utf-8")
+        (root / "template.pptx").write_text("template", encoding="utf-8")
+        (root / "mapping.json").write_text(json.dumps({"layouts": {"default": "Title and Content"}}), encoding="utf-8")
+        (root / "deck.pdf").write_bytes(b"%PDF-1.4\n")
+        (root / "png").mkdir()
+        (root / "png" / "page1.png").write_bytes(PNG_1X1)
+        case = {
+            "case_id": "execute-case",
+            "output_contract": {
+                "required_files": ["deck.pptx", "deck.pdf", "png", "adaptation.json", "verification.json", "template_map.json"],
+                "required_fields": [
+                    "case_id", "status", "source.path", "template.path", "mapping.path",
+                    "adaptation_report.path", "deck.path", "export.path", "verification.ok",
+                ],
+            },
+        }
+        (root / "case.json").write_text(json.dumps(case), encoding="utf-8")
+        return root
+
+    def test_execute_supplies_evidence_and_finalizes(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = self.make_inputs(root)
+            adaptation = {
+                "ok": True, "slide_count": 1, "slides": [{}], "deviations": [],
+                "inheritance_ok": True,
+            }
+
+            def fake_adapt(source, template_path, mapping, out, outline, report):
+                template._write_json(report, adaptation)
+                template._write_json(Path(out).parent / "template_map.json", {"inheritance_ok": True})
+                return adaptation
+
+            def verified(**kwargs):
+                value = successful_verification(**kwargs)
+                value.update({"render_ok": True, "matches_pptx": True})
+                return value
+
+            with mock.patch.object(template, "adapt_deck", side_effect=fake_adapt) as adapted, \
+                    mock.patch.object(template, "verify_artifacts", side_effect=verified) as checked:
+                result = template.execute_pipeline(
+                    source=root / "source.pptx", template=root / "template.pptx",
+                    mapping=root / "mapping.json", case=root / "case.json",
+                    pdf=root / "deck.pdf", png_dir=root / "png", out=root / "deck.pptx",
+                    report=root / "adaptation.json", draft=root / "draft.json",
+                    verification=root / "verification.json", result=root / "result.json",
+                )
+            self.assertEqual(result["status"], "success", result.get("status_reason"))
+            self.assertEqual(adapted.call_count, 1)
+            self.assertEqual(checked.call_count, 2)
+            self.assertEqual(checked.call_args.kwargs["source"], str(root / "source.pptx"))
+            self.assertEqual(checked.call_args.kwargs["expectations"], str(root / "adaptation.json"))
+            self.assertEqual(checked.call_args.kwargs["template"], str(root / "template.pptx"))
+            self.assertEqual(checked.call_args.kwargs["expected_slides"], 1)
+            self.assertFalse(checked.call_args.kwargs["_allow_implicit_expectations"])
+            draft = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+            for key in ("source", "template", "mapping", "adaptation_report"):
+                self.assertIn("path", draft[key])
+            self.assertEqual(draft["adaptation_report"]["path"], str(root / "adaptation.json"))
+            self.assertTrue(result["finalization"]["reread_verified"])
+            self.assertEqual(json.loads((root / "result.json").read_text(encoding="utf-8")), result)
+
+    def test_execute_adapt_failure_still_writes_partial_result(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = self.make_inputs(root)
+            (root / "deck.pptx").unlink()
+            with mock.patch.object(template, "adapt_deck", side_effect=RuntimeError("adapt boom")):
+                result = template.execute_pipeline(
+                    source=root / "source.pptx", template=root / "template.pptx",
+                    mapping=root / "mapping.json", case=root / "case.json",
+                    pdf=root / "missing.pdf", png_dir=root / "missing-png",
+                    out=root / "deck.pptx", report=root / "adaptation.json",
+                    draft=root / "draft.json", verification=root / "verification.json",
+                    result=root / "result.json",
+                )
+            self.assertEqual(result["status"], "partial")
+            self.assertIn("adapt boom", result["status_reason"])
+            self.assertTrue((root / "adaptation.json").is_file())
+            self.assertTrue((root / "verification.json").is_file())
+            self.assertTrue(result["finalization"]["reread_verified"])
+            self.assertEqual(json.loads((root / "result.json").read_text(encoding="utf-8")), result)
+
+
 class BinaryArtifactTests(unittest.TestCase):
     def test_pdf_fallback_counts_actual_page_objects(self):
         payload = b"""%PDF-1.4
@@ -461,15 +594,44 @@ class BinaryArtifactTests(unittest.TestCase):
             self.assertEqual(result["method"], "binary-page-object-scan")
             self.assertIn("limitation", result)
 
+    def test_pdf_fallback_ignores_page_marker_inside_stream(self):
+        payload = b"""%PDF-1.4
+1 0 obj << /Type /Page >> endobj
+2 0 obj << /Length 24 >> stream
+/Type /Page not a page
+endstream endobj
+%%EOF
+"""
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "stream.pdf"
+            path.write_bytes(payload)
+            with mock.patch.dict(sys.modules, {"pypdf": None, "fitz": None}), \
+                    mock.patch.object(template.shutil, "which", return_value=None):
+                result = template._pdf_page_count(path)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["page_count"], 1)
+
     def test_png_validation_checks_real_binary(self):
-        encoded = b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9WlS8AAAAASUVORK5CYII="
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "page1.png"
-            path.write_bytes(base64.b64decode(encoded))
+            path.write_bytes(PNG_1X1)
             result = template._validate_png(path)
             self.assertTrue(result["ok"], result)
             self.assertEqual((result["width"], result["height"]), (1, 1))
+            self.assertEqual(result["method"], "chunk-structure-and-crc")
             path.write_bytes(b"not a png")
+            self.assertFalse(template._validate_png(path)["ok"])
+
+    def test_png_validation_rejects_crc_corruption_and_truncation(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "page1.png"
+            corrupted = bytearray(PNG_1X1)
+            corrupted[45] ^= 1  # IDAT payload；旧实现只看 signature/IEND 会误收。
+            path.write_bytes(corrupted)
+            result = template._validate_png(path)
+            self.assertFalse(result["ok"])
+            self.assertIn("CRC", result["error"])
+            path.write_bytes(PNG_1X1[:-3])
             self.assertFalse(template._validate_png(path)["ok"])
 
 
@@ -496,6 +658,7 @@ class PptxIntegrationTests(unittest.TestCase):
     def test_adapt_rebuilds_table_and_preserves_long_body_picture_notes(self):
         from pptx import Presentation
         from pptx.util import Cm
+        from pptx.enum.text import MSO_AUTO_SIZE
 
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
@@ -540,7 +703,9 @@ class PptxIntegrationTests(unittest.TestCase):
                 [[actual_tables[0].cell(row, column).text for column in range(2)] for row in range(2)],
                 cells,
             )
-            self.assertIn(long_body, "\n".join(shape.text for shape in actual_slide.shapes if shape.has_text_frame))
+            actual_body = next(shape for shape in actual_slide.shapes if shape.has_text_frame and long_body in shape.text)
+            self.assertTrue(actual_body.text_frame.word_wrap)
+            self.assertEqual(actual_body.text_frame.auto_size, MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE)
             self.assertEqual(actual_slide.notes_slide.notes_text_frame.text, "完整演讲备注")
             self.assertEqual(report["verification"]["slides"][0]["picture_count"], 1)
             self.assertFalse(report["verification"]["slides"][0]["pictures"][0]["stretch_suspected"])

@@ -13,8 +13,8 @@ description: >-
 把一份"很脏"的科研数据表，变成**可直接支撑下游统计、且每一步都能被复核**的干净结果。本 Skill 围绕五个处理目标工作：
 
 - **缺失值**：区分「未检测」「低于检出限（<LOD）」「录入缺失」「真值 0」四种，按字段语义选择"标注"或"保留原值"策略；**绝不**用均值/中位数/前向填充去插补缺失或无效源值。
-- **异常值**：先用数据字典给出的物理上下限（量纲合理区间）判硬异常，再用分布诊断（IQR/稳健 z）判软异常；给出"保留/剔除/盖帽"的理由，**默认只标注不静默删除**。
-- **重复记录**：按真实主键（样品编号、时间戳、受试者标识、批次等）识别重复；同时归一化大小写/空格/单位写法，识别近似重复；明确保留哪一条及依据。
+- **异常值**：先按数据字典给出的物理上下限（量纲合理区间）判硬异常；只有工作单明确要求时才做分布诊断（IQR/稳健 z）；给出"保留/剔除/盖帽"的依据，**默认只标注不静默删除**。
+- **重复记录**：按字典/工作单指定的真实主键识别重复；只有显式 `normalize=true` 才归一化大小写/空格/全半角，只有显式 `keep` 才合并；跨表或近似重复不得在规则外推断。
 - **格式与单位转换**：处理编码乱码、分隔符、日期时区、数值与文本混排、科学计数法、单位换算与有效位；转换**可逆或留有映射表**，不静默丢精度。
 - **数据质量报告**：生成字段级问题清单（缺失率、异常条数、重复组、转换记录、处理动作与影响范围），**报告数字必须与清洗后结果表对得上**。
 
@@ -57,21 +57,29 @@ python scripts/clean.py finalize --case /input/case.json --draft /app/work/resul
 4. **结构化读入**：用 `scripts/clean.py infer <数据表> -o /app/work/table.json` 自动检测编码/分隔符，解析成行列结构；脚本失败就用 `scientific-python` 直接读，或手工解析。
 5. **逐字段清洗**：按下面「五类处理规则」逐字段执行，每处改动写进 `change_log`（字段、原值、新值、规则、理由、影响行数）。
 6. **质量报告**：按「数据质量报告」生成字段级问题清单，**逐项数字来自清洗日志与清洗后结果表**（缺失率、异常条数、重复组、转换条数），不一致就重算；无法从现有数据计算的项目写 `unreported`，不补造数字。
-7. **草稿与最终落盘**：先把草稿写为 `/app/work/result_draft.json`，再执行上面的精确 `finalize` 命令；这是唯一写 `/app/output/result.json` 的步骤。清洗表另存 `/app/output/cleaned_data.csv`（或按契约要求的格式）。
+7. **草稿与最终落盘**：先把草稿写为 `/app/work/result_draft.json`，再执行上面的精确 `finalize` 命令；或用显式 JSON 工作单的 `execute` 自动串起这些步骤。只有 `finalize`（含 `execute` 内部调用）写 `/app/output/result.json`。清洗表另存 `/app/output/cleaned_data.csv`（或按契约要求的格式）。
 
-可用明确规则 JSON 端到端执行（只执行规则中声明的字段转换和去重保留规则）：
+可用明确规则 JSON 端到端执行（只执行规则中声明的字段转换、QC 标注和去重保留规则）：
 
 ```bash
 python scripts/clean.py run /app/work/raw_copy.csv --rules /app/work/cleaning_rules.json --cleaned /app/output/cleaned_data.csv --report /app/work/quality_report.json -o /app/work/run_summary.json
 ```
 
-规则示例：`{"field_rules":{"conc":{"source_unit":"g","target_unit":"mg","missing_sentinels":[9999]}},"dedup":{"keys":["sample_id"],"keep":"first"}}`。`target_unit` 是显式换算指令；只有 `source_unit` 而无 `target_unit` 时不会换算。`dedup.keep` 省略时只报告重复、不合并。
+规则示例：`{"field_rules":{"conc":{"data_type":"numeric","source_unit":"g","target_unit":"mg","missing_sentinels":[9999],"value_range":[0,2500]}},"dedup":{"keys":["sample_id"],"keep":"first","normalize":false}}`。`target_unit` 是显式换算指令；只有 `source_unit` 而无 `target_unit` 时不会换算。`value_range` 是换算后（未换算则原始数值尺度）的物理 QC 闭区间，越界只标注、不改值；`run` 不自动做 IQR/MAD。`dedup.keep` 省略时只报告重复、不合并，`normalize` 缺省为 `false`。
+
+若 Agent 已把实际案例的明确工作单**忠实转录**为可执行 JSON（不是自动猜自然语言规则），用一条命令完成 `run → result_draft.json → finalize`，减少漏落盘步骤：
+
+```bash
+python scripts/clean.py execute --workorder /app/work/executable_workorder.json
+```
+
+可执行工作单必须显式给出 `case/input/rules/cleaned/report/draft/result` 七个路径及 `result_base`（含案例特定契约字段和显式 `status`）；相对路径以工作单所在目录解析。命令从实际运行报告生成 `cleaned_table/quality_report/cell_audit/change_log/conversion_log/run_summary`，保留 `result_base` 的其他字段，再调用同一个 `finalize` 门。输出路径不得覆盖 case/input/rules，且四个产物路径必须不同；显式单位换算不可用时保留原值、记 `uncertainty` 并把 `execute` 降为 `partial`。最小输入文件、完整命令和**示意输出**见 `examples/README.md`；示例不是正式案例答案。
 
 ## 五类处理规则（逐字段执行，写依据）
 
 ### 1. 缺失值：先分类，后处置，不插补
 
-- 用字典逐字段区分哨兵值：空串、纯空格、`NA`/`N/A`/`NaN`/`null`/`None`、`-`、`.` 等可作为通用文本缺失；`-999`/`-9999`/`9999` 等**数字只有字典明确声明时才是该字段的缺失哨兵**，否则按真实数值处理。`<LOD`/`未检出`/`低于检出限` 是 censored；`未检测`/`未报告` 是 not_measured，二者均不与普通 missing 混计。
+- 用字典逐字段区分哨兵值：脚本**缺省只把空串/纯空格/JSON null 判为普通 missing**；`NA`/`N/A`/`NaN`/`null`/`None`/`ND`/`NQ`/`-`/`.` 等非空白字符串以及 `-999`/`-9999`/`9999` 等数字，只有该字段 `missing_sentinels` 明确声明时才判缺失，否则原值保留，文本字段不误报 missing，数值字段无法解析时标 `parse_error`。`<LOD`、数值上界表达如 `<0.01`、`未检出`/`低于检出限` 是 censored；`未检测`/`未报告` 是 not_measured，二者均不与普通 missing 混计。
 - 分类：
   - **真值 0**：数值 0 或字符串 "0"/"0.0"，不是缺失，保留。
   - **低于检出限（<LOD）**：`<LOD`、`<0.01` 等带 `<` 的边界表达，保留原始表达并加 `status=<LOD`，不改成 0、不改成 LOD 的一半。
@@ -81,21 +89,21 @@ python scripts/clean.py run /app/work/raw_copy.csv --rules /app/work/cleaning_ru
 
 ### 2. 异常值：先物理边界，后分布诊断，只标注
 
-- 硬异常：字典给出的物理上下限（如浓度不可为负、比例应在 [0,1]、温度应有量纲区间）之外的值 → `outlier=physical`。
-- 软异常：无字典边界时，用 `scripts/clean.py outliers` 做 IQR（1.5×IQR）或稳健 z（MAD）诊断 → `outlier=distribution`。
+- 硬异常：把字典给出的物理上下限显式转录为 `value_range` 或 `min/max`；越界值 → `outlier=physical`，保留原值并在 `cell_audit`/日志标状态。区间有 `target_unit` 时按换算后数值判定，否则按原始数值尺度判定。
+- 软异常：只有工作单明确允许分布诊断时，才用 `scripts/clean.py outliers` 做 IQR（1.5×IQR）或稳健 z（MAD）诊断 → `outlier=distribution`；`run/execute` 不会自行添加此步骤。
 - 处置默认**标注不删除**：加 `outlier_flag` + `reason`（真实高值/加样失误/录入错误/单位错误）。确需剔除或盖帽（winsorize）时，必须在 `change_log` 写明理由，并在报告中说明影响范围。
 - **单位错误是常见假异常**：先按字典核对单位，把"一处 mg/L、一处 μg/mL"先换算对齐，再判异常，避免把单位不一致误判为异常。
 
 ### 3. 重复记录：先主键，后近似归一
 
-- 主键：从字典/工作单确定真实主键；所有指定键列必须实际存在，否则命令失败。任一主键值为空的记录不自动合并，保留并记录其重复状态无法判定。
-- 近似重复：只对主键做去首尾空格、统一大小写、全半角的确定性归一并报告分组；不同主键但内容一致的，标 `duplicate=approximate` 并说明，不擅自合并。
+- 主键：从字典/工作单确定真实主键；所有指定键列必须实际存在，否则命令失败。任一主键值为空或命中该字段显式缺失哨兵的记录不自动合并，保留并记录其重复状态无法判定。
+- 近似重复：主键比较缺省为精确匹配；只有工作单明确给出 `normalize=true`（CLI 为 `--normalize`）时，才对主键去首尾空格、统一大小写、全半角并分组。不得自行做跨表对齐或模糊匹配。
 - 保留哪一条：必须由工作单或显式 `--keep first|last|most_complete` 决定；未给保留规则时 `dedup` 默认 `report_only`，一行不删。合并日志记录源 CSV 行号（表头为第 1 行）、原始行索引、保留行和规则。
 
 ### 4. 格式与单位转换：无损、可逆、留映射
 
 - 编码：乱码按"常见 GBK/UTF-8/Latin-1 混淆"修复（如 `Âµg`→`μg`），用 `scripts/clean.py fix-encoding`；修不了的保留原文并标 `uncertainty`。
-- 数值解析：处理合法千分位、科学计数法、括号负数与前后空格；解析结果同时保留 `raw_unit`、`status`、`parse_error` 和原值。`12%` 解析为原始尺度数值 12、单位 `%`，不会静默变为 0.12；`2.3 mg/L` 保留 `mg/L`。换算只能由明确目标单位与映射执行，失败标 `parse_error`，不猜值。
+- 数值解析：处理合法千分位（含 `1,234.5 mg`）、科学计数法、括号负数与前后空格；`run/execute` 的 `cell_audit` 对每个清洗后单元格保留 `source_row/field/raw_value/value/status/raw_unit/source_unit/target_unit/parse_error/error/outlier/changed`。`12%` 解析为原始尺度数值 12、单位 `%`，不会静默变为 0.12；`2.3 mg/L` 保留 `mg/L`。换算只能由明确目标单位与映射执行，失败保留值并标 `error`，不猜值。
 - 日期/时区：统一为 ISO 8601 + 时区；转换留映射，不把日期静默转成文本。
 - 单位换算：按字典的逐指标单位规则换算（如 mg/L↔μg/mL 因子 1、g↔mg 因子 1000），换算记录进入 `conversion_log`（字段、原值、原单位、新值、新单位、因子）；**不静默丢精度**，保留足够有效位。
 - 有效位：记录原始有效位，四舍五入只做显示层，中间计算用全精度。
@@ -108,7 +116,7 @@ python scripts/clean.py run /app/work/raw_copy.csv --rules /app/work/cleaning_ru
 |---|---|---|---|---|---|---|---|
 | … | … | … | … | … | … | … | … |
 
-**关键**：缺失/异常从清洗后结果表重算，重复/转换/动作从结构化日志重算；对不上就修正。每字段补 `duplicate_groups`、`conversions`、`action`、`affected_rows`，总账固定为 `raw/cleaned/dropped/merged`，满足 `raw = cleaned + dropped + merged`。没有原始行数或日志时相应项写 `unreported`，不把未知当 0。
+**关键**：缺失/解析错误从清洗后结果表重算；`run/execute` 的异常仅统计显式 `value_range` 日志，重复/动作从结构化日志重算；字段 `conversions` 只计仍保留在清洗表中的源行，完整 `conversion_log` 另保留后来被合并行的处理证据，二者口径不得混淆。每字段补 `duplicate_groups`、`conversions`、`action`、`affected_rows`，`affected_rows` 用原始源行号；总账固定为 `raw/cleaned/dropped/merged`，满足 `raw = cleaned + dropped + merged`。没有原始行数或日志时相应项写 `unreported`，不把未知当 0。文本列不把普通字符串计为数值 `parse_errors`。
 
 ## 输出契约（result.json）
 
@@ -130,7 +138,10 @@ python scripts/clean.py run /app/work/raw_copy.csv --rules /app/work/cleaning_ru
     "row_totals": {"raw": 100, "cleaned": 100, "dropped": 0, "merged": 2}
   },
   "change_log": [
-    {"field": "字段", "row": 3, "old_value": "-999", "new_value": "missing(not_measured)", "rule": "字典哨兵", "reason": "哨兵值"}
+    {"field": "字段", "source_row": 3, "old_value": "-999", "new_value": "-999", "status": "missing", "rule": "字典哨兵", "reason": "原值保留，不插补"}
+  ],
+  "cell_audit": [
+    {"source_row": 3, "field": "conc", "raw_value": "1 g", "value": "1000", "status": "numeric", "raw_unit": "g", "source_unit": "g", "target_unit": "mg", "parse_error": null, "error": null, "outlier": null, "changed": true}
   ],
   "conversion_log": [
     {"field": "浓度", "old_value": 1, "old_unit": "mg/L", "new_value": 1, "new_unit": "μg/mL", "factor": 1}
@@ -173,8 +184,8 @@ python scripts/clean.py run /app/work/raw_copy.csv --rules /app/work/cleaning_ru
 - [ ] 字典里每个字段的语义、单位、上下限、哨兵值都记录在案。
 - [ ] 原始数据已原样快照，未覆盖原文件。
 - [ ] 缺失值已分类（真值 0 / <LOD / 未检测 / 录入缺失），未插补。
-- [ ] 异常值已按物理边界 + 分布诊断标注，剔除/盖帽有理由。
-- [ ] 重复已按主键 + 近似归一处理，保留依据写明。
+- [ ] 异常值已按明确物理边界标注；分布诊断仅在工作单明确要求时执行，剔除/盖帽有明确依据。
+- [ ] 重复已按明确主键处理；近似归一和保留规则均显式声明，未擅自跨表或模糊匹配合并。
 - [ ] 单位/编码/日期/数值转换无损可逆，留有映射或 `conversion_log`。
 - [ ] 质量报告逐字段齐全，数字与结果表一致。
 - [ ] `result.json` 含 `case_id`，字段与 `output_contract` 一致，状态与不确定性诚实标注。

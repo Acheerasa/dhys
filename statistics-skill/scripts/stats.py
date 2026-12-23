@@ -14,9 +14,12 @@ unavailable。t/F/卡方尾概率由不完全 beta 与 regularized gamma Q 计�
   posthoc      data.json --outcome C --group G [--method holm|bonferroni|tukey]
   correlate    data.json --x C1 --y C2 [--method pearson|spearman]
   categorical  data.json --col1 A --col2 B    -> 卡方/Fisher + Cramér's V
+  chart        data.json (--outcome C --group G | --x C1 --y C2) --output chart.png
+  run          SOURCE [--outcome C --group G] --draft result_draft.json
+  execute      SOURCE [--outcome C --group G] --draft result_draft.json --case case.json --output result.json
   finalize     --case case.json --draft result_draft.json --output result.json
 
-诊断命令不会自动写 /app/output/result.json；只有 finalize 写最终结果。
+诊断命令不会自动写 /app/output/result.json；run 只写草稿，execute = run + finalize。
 
 data.json 结构：{"columns": {col: [..]}, "meta": {source, n_rows}}
 """
@@ -25,9 +28,12 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import math
+import platform
+import random
 import sqlite3
 import sys
 from pathlib import Path
@@ -62,20 +68,22 @@ def is_missing(v):
 
 
 def to_float(v):
-    """Return float or None (missing/unparseable)."""
+    """Return a finite float or None (missing, non-finite, or unparseable)."""
     if isinstance(v, (int, float)) and not isinstance(v, bool):
-        return float(v)
+        value = float(v)
+        return value if math.isfinite(value) else None
     s = str(v).strip().replace(",", "")
     if s.lower() in MISSING:
         return None
     try:
-        return float(s)
-    except ValueError:
+        value = float(s)
+        return value if math.isfinite(value) else None
+    except (TypeError, ValueError):
         return None
 
 
 def numeric_series(values):
-    return [to_float(v) for v in values if to_float(v) is not None]
+    return [value for v in values for value in [to_float(v)] if value is not None]
 
 
 def mean(xs):
@@ -106,36 +114,47 @@ def quantile(xs, q):
 
 
 def skewness(xs):
+    """Adjusted Fisher-Pearson sample skewness, equivalent to SciPy bias=False."""
     n = len(xs)
     if n < 3:
         return None
     m = mean(xs)
-    s = sd(xs)
-    if not s:
+    m2 = sum((x - m) ** 2 for x in xs) / n
+    m3 = sum((x - m) ** 3 for x in xs) / n
+    if m2 <= 0:
         return None
-    return (sum((x - m) ** 3 for x in xs) / n) / (s ** 3)
+    g1 = m3 / (m2 ** 1.5)
+    return math.sqrt(n * (n - 1)) / (n - 2) * g1
 
 
 def kurtosis(xs):
+    """Bias-corrected excess kurtosis, equivalent to SciPy fisher=True,bias=False."""
     n = len(xs)
     if n < 4:
         return None
     m = mean(xs)
-    s = sd(xs)
-    if not s:
+    m2 = sum((x - m) ** 2 for x in xs) / n
+    m4 = sum((x - m) ** 4 for x in xs) / n
+    if m2 <= 0:
         return None
-    return (sum((x - m) ** 4 for x in xs) / n) / (s ** 4) - 3
+    g2 = m4 / (m2 ** 2) - 3.0
+    return (n - 1.0) / ((n - 2.0) * (n - 3.0)) * ((n + 1.0) * g2 + 6.0)
 
 
 def describe_column(values):
     nums = numeric_series(values)
     n = len(values)
     missing = sum(1 for v in values if is_missing(v))
+    nonmissing = n - missing
     res = {
         "n": n,
         "n_numeric": len(nums),
+        "n_valid": len(nums) if nums else nonmissing,
         "missing": missing,
         "missing_rate": round(missing / n, 4) if n else 0,
+        "unparseable_or_nonfinite": nonmissing - len(nums) if nums else 0,
+        "inferred_type": "numeric" if nums and len(nums) == nonmissing else ("mixed" if nums else "categorical"),
+        "statistic_basis": "n is input rows; numeric summaries use finite numeric values only",
     }
     if nums:
         res.update({
@@ -149,6 +168,10 @@ def describe_column(values):
             "max": round(max(nums), 6),
             "skewness": round(skewness(nums), 6) if skewness(nums) is not None else None,
             "kurtosis": round(kurtosis(nums), 6) if kurtosis(nums) is not None else None,
+            "sd_method": "sample SD, denominator n-1",
+            "quantile_method": "linear interpolation, NumPy/SciPy type-7 convention",
+            "skewness_method": "adjusted Fisher-Pearson, SciPy bias=False equivalent",
+            "kurtosis_method": "bias-corrected excess kurtosis, SciPy fisher=True,bias=False equivalent",
         })
     return res
 
@@ -399,14 +422,96 @@ def _mann_whitney_u(x1, x2):
     return min(U1, U2), n1, n - n1
 
 
+def _mann_whitney_u1(x1, x2):
+    """U for the first sample, preserving direction (average ranks for ties)."""
+    combined = [(float(v), 0) for v in x1] + [(float(v), 1) for v in x2]
+    combined.sort(key=lambda p: p[0])
+    ranks = _rank_avg([p[0] for p in combined])
+    n1 = len(x1)
+    r1 = sum(rank for rank, pair in zip(ranks, combined) if pair[1] == 0)
+    return r1 - n1 * (n1 + 1) / 2.0
+
+
+def rank_biserial(x1, x2, u1=None):
+    """Directional rank-biserial correlation: 2*U1/(n1*n2)-1."""
+    if not x1 or not x2:
+        return None
+    if u1 is None:
+        u1 = _mann_whitney_u1(x1, x2)
+    return 2.0 * float(u1) / (len(x1) * len(x2)) - 1.0
+
+
+def matched_rank_biserial(differences):
+    """Matched-pairs rank-biserial correlation from signed ranks of nonzero differences."""
+    nonzero = [d for d in differences if d != 0]
+    if not nonzero:
+        return None
+    ranks = _rank_avg([abs(d) for d in nonzero])
+    w_plus = sum(r for r, d in zip(ranks, nonzero) if d > 0)
+    w_minus = sum(r for r, d in zip(ranks, nonzero) if d < 0)
+    total = w_plus + w_minus
+    return (w_plus - w_minus) / total if total else None
+
+
+BOOTSTRAP_SEED = 20250308
+BOOTSTRAP_REPLICATES = 1000
+
+
+def _bootstrap_ci(statistic, groups, level=0.95, paired=False):
+    """Reproducible percentile bootstrap; resamples groups, or indices for pairs."""
+    if not 0 < level < 1 or not groups or any(len(g) == 0 for g in groups):
+        return None, 0
+    rng = random.Random(BOOTSTRAP_SEED)
+    estimates = []
+    for _ in range(BOOTSTRAP_REPLICATES):
+        if paired:
+            indices = [rng.randrange(len(groups[0])) for _ in groups[0]]
+            sampled = [[g[i] for i in indices] for g in groups]
+        else:
+            sampled = [[g[rng.randrange(len(g))] for _ in g] for g in groups]
+        try:
+            value = statistic(*sampled)
+            if value is not None and math.isfinite(value):
+                estimates.append(float(value))
+        except (ArithmeticError, ValueError, ZeroDivisionError):
+            continue
+    if not estimates:
+        return None, 0
+    alpha = (1.0 - level) / 2.0
+    return [quantile(estimates, alpha), quantile(estimates, 1.0 - alpha)], len(estimates)
+
+
+def _rounded_ci(ci):
+    return [round(v, 4) for v in ci] if ci is not None else None
+
+
+def _effect_magnitude(value):
+    if value is None:
+        return None
+    a = max(0.0, value)
+    return "negligible" if a < 0.01 else ("small" if a < 0.06 else ("medium" if a < 0.14 else "large"))
+
+
 def magnitude_d(d):
     a = abs(d)
-    return "small" if a < 0.5 else ("medium" if a < 0.8 else "large")
+    return "negligible" if a < 0.2 else ("small" if a < 0.5 else ("medium" if a < 0.8 else "large"))
+
+
+def magnitude_rank_biserial(value):
+    a = abs(value)
+    return "negligible" if a < 0.1 else ("small" if a < 0.3 else ("medium" if a < 0.5 else "large"))
+
+
+def _group_summary(group):
+    return {"n": len(group), "mean": mean(group), "sd": sd(group),
+            "median": quantile(group, 0.5), "q1": quantile(group, 0.25),
+            "q3": quantile(group, 0.75), "mean_ci": mean_ci(group)}
 
 
 def two_group_compare(x1, x2, paired=False):
-    """Compare groups without treating unavailable assumptions as rejections."""
-    out = {"n": [len(x1), len(x2)]}
+    """Compare two groups; effect size and CI always match the selected design/test."""
+    out = {"n": [len(x1), len(x2)], "design": "paired" if paired else "independent",
+           "group_descriptives": [_group_summary(x1), _group_summary(x2)]}
     n1, n2 = len(x1), len(x2)
     if paired:
         if n1 != n2:
@@ -426,18 +531,46 @@ def two_group_compare(x1, x2, paired=False):
                         "reason": "zero variance of paired differences"})
         elif sh["status"] == "supports" and _HAVE_SCIPY:
             t, p = st.ttest_rel(x1, x2)
-            out.update({"test": "paired t", "statistic": float(t), "df": n1 - 1, "p": float(p)})
+            out.update({"test": "paired t", "statistic": float(t), "df": n1 - 1,
+                        "p": float(p), "status": "success",
+                        "method_explanation": "paired observations; Shapiro-Wilk was applied to within-pair differences"})
         elif sh["status"] == "rejects" and _HAVE_SCIPY:
             try:
                 w, p = st.wilcoxon(x1, x2)
-                out.update({"test": "Wilcoxon signed-rank", "statistic": float(w), "p": float(p)})
+                out.update({"test": "Wilcoxon signed-rank", "statistic": float(w), "p": float(p),
+                            "status": "success",
+                            "method_explanation": "paired observations; within-pair differences rejected normality"})
             except Exception as exc:
                 out.update({"test": "unavailable", "p": None, "status": "unavailable", "reason": str(exc)})
+        if out.get("p") is not None and not math.isfinite(out["p"]):
+            out.update({"test": "unavailable", "statistic": None, "p": None,
+                        "status": "unavailable", "reason": "non-finite test result"})
         d = mean(diffs) / sd(diffs) if sd(diffs) not in (None, 0) else None
-        out["effect_size"] = {"type": "Cohen's dz", "value": round(d, 4) if d is not None else None,
-                              "magnitude": magnitude_d(d) if d is not None else None}
+        if out.get("test") == "Wilcoxon signed-rank":
+            effect = matched_rank_biserial(diffs)
+            ci, used = _bootstrap_ci(
+                lambda a, b: matched_rank_biserial([u - v for u, v in zip(a, b)]),
+                [x1, x2], paired=True)
+            out["effect_size"] = {
+                "type": "matched-pairs rank-biserial correlation", "value": round(effect, 4) if effect is not None else None,
+                "cohens_dz": round(d, 4) if d is not None else None,
+                "ci": _rounded_ci(ci), "ci_method": "percentile bootstrap over pairs; seed=20250308",
+                "ci_replicates": used, "magnitude": magnitude_rank_biserial(effect) if effect is not None else None,
+                "direction": "positive means A-B differences tend to be positive"}
+        else:
+            se = math.sqrt(1.0 / n1 + d * d / (2.0 * (n1 - 1))) if d is not None and n1 > 1 else None
+            ci = [d - 1.96 * se, d + 1.96 * se] if se is not None else None
+            out["effect_size"] = {"type": "Cohen's dz", "value": round(d, 4) if d is not None else None,
+                                  "ci": _rounded_ci(ci), "ci_method": "normal approximation for Cohen's dz",
+                                  "magnitude": magnitude_d(d) if d is not None else None}
         out["mean_difference"] = mean(diffs)
         out["mean_difference_ci"] = mean_ci(diffs)
+        out["confidence_intervals"] = [
+            {"estimate": "mean paired difference A-B", "value": mean(diffs),
+             "ci": mean_ci(diffs), "level": 0.95, "method": "Student t inverse CDF"},
+            {"estimate": out["effect_size"]["type"], "value": out["effect_size"]["value"],
+             "ci": out["effect_size"]["ci"], "level": 0.95, "method": out["effect_size"]["ci_method"]}]
+        out["direction"] = "A > B" if mean(diffs) > 0 else ("A < B" if mean(diffs) < 0 else "A = B")
         return out
 
     sh1, sh2 = shapiro_test(x1), shapiro_test(x2)
@@ -453,38 +586,74 @@ def two_group_compare(x1, x2, paired=False):
         t, p = st.ttest_ind(x1, x2, equal_var=equal_var)
         df = n1 + n2 - 2 if equal_var else _welch_df(x1, x2)
         out.update({"test": "Student's t" if equal_var else "Welch's t",
-                    "statistic": float(t), "df": df, "p": float(p)})
+                    "statistic": float(t), "df": df, "p": float(p), "status": "success",
+                    "method_explanation": "independent groups; both normality checks passed; " +
+                                          ("equal variances supported" if equal_var else "equal variances not assumed")})
         if lev["status"] == "unavailable":
             out["method_note"] = "variance homogeneity unavailable; Welch test used without assuming equal variances"
-    elif statuses == {"rejects"} or "rejects" in statuses:
-        if _HAVE_SCIPY:
-            try:
-                u, p = st.mannwhitneyu(x1, x2, alternative="two-sided")
-                out.update({"test": "Mann-Whitney U", "statistic": float(u), "p": float(p)})
-            except Exception as exc:
-                out.update({"test": "unavailable", "p": None, "status": "unavailable", "reason": str(exc)})
+    elif "rejects" in statuses and _HAVE_SCIPY:
+        try:
+            u, p = st.mannwhitneyu(x1, x2, alternative="two-sided")
+            out.update({"test": "Mann-Whitney U", "statistic": float(u), "p": float(p), "status": "success",
+                        "method_explanation": "independent groups; at least one normality check rejected; rank-based comparison"})
+        except Exception as exc:
+            out.update({"test": "unavailable", "p": None, "status": "unavailable", "reason": str(exc)})
+    if out.get("test") is None:
+        out.update({"test": "unavailable", "p": None, "status": "unavailable",
+                    "reason": "no valid test branch; SciPy and assumption results are required"})
     if out.get("p") is not None and not math.isfinite(out["p"]):
         out.update({"test": "unavailable", "statistic": None, "p": None,
                     "status": "unavailable", "reason": "non-finite test result"})
 
-    d = cohens_d(x1, x2)
-    g = hedges_g(x1, x2)
-    estimate = g if g is not None else d
-    ci = d_ci(x1, x2, d=estimate) if estimate is not None else None
-    out["effect_size"] = {
-        "type": "Hedges' g" if g is not None else "Cohen's d",
-        "value": round(g, 4) if g is not None else (round(d, 4) if d is not None else None),
-        "cohens_d": round(d, 4) if d is not None else None,
-        "ci": [round(v, 4) for v in ci] if ci is not None else None,
-        "ci_method": "normal approximation for the reported Hedges' g" if g is not None else "normal approximation for Cohen's d",
-        "magnitude": magnitude_d(estimate) if estimate is not None else None,
-    }
+    if out.get("test") == "Mann-Whitney U":
+        effect = rank_biserial(x1, x2, out["statistic"])
+        ci, used = _bootstrap_ci(rank_biserial, [x1, x2])
+        out["effect_size"] = {
+            "type": "rank-biserial correlation", "value": round(effect, 4),
+            "ci": _rounded_ci(ci), "ci_method": "percentile bootstrap within groups; seed=20250308",
+            "ci_replicates": used, "magnitude": magnitude_rank_biserial(effect),
+            "definition": "2*U1/(n1*n2)-1; positive means values in A tend to exceed B"}
+    else:
+        d = cohens_d(x1, x2)
+        g = hedges_g(x1, x2)
+        estimate = g if g is not None else d
+        ci = d_ci(x1, x2, d=estimate) if estimate is not None else None
+        out["effect_size"] = {
+            "type": "Hedges' g" if g is not None else "Cohen's d",
+            "value": round(g, 4) if g is not None else (round(d, 4) if d is not None else None),
+            "cohens_d": round(d, 4) if d is not None else None,
+            "ci": _rounded_ci(ci),
+            "ci_method": "normal approximation for the reported Hedges' g" if g is not None else "normal approximation for Cohen's d",
+            "magnitude": magnitude_d(estimate) if estimate is not None else None}
+        if out.get("test") == "unavailable":
+            out["effect_size"]["note"] = "descriptive standardized mean difference only; no inferential test was available"
     cis = [mean_ci(x1), mean_ci(x2)]
-    out["mean_ci"] = [{"mean": round(mean(group), 4),
-                       "ci": [round(v, 4) for v in ci] if ci else None,
+    out["mean_ci"] = [{"mean": round(mean(group), 4), "ci": _rounded_ci(ci),
                        "level": 0.95, "method": "Student t inverse CDF"}
                       for group, ci in zip((x1, x2), cis)]
-    out["direction"] = "A > B" if mean(x1) > mean(x2) else ("A < B" if mean(x1) < mean(x2) else "A = B")
+    mean_difference = mean(x1) - mean(x2)
+    difference_ci = None
+    if out.get("test") == "Student's t":
+        sp = math.sqrt(((n1 - 1) * variance(x1) + (n2 - 1) * variance(x2)) / (n1 + n2 - 2))
+        se = sp * math.sqrt(1.0 / n1 + 1.0 / n2)
+        critical = _t_critical(n1 + n2 - 2)
+        difference_ci = [mean_difference - critical * se, mean_difference + critical * se]
+    elif out.get("test") == "Welch's t":
+        se = math.sqrt(variance(x1) / n1 + variance(x2) / n2)
+        critical = _t_critical(out["df"])
+        difference_ci = [mean_difference - critical * se, mean_difference + critical * se]
+    out["mean_difference"] = mean_difference
+    out["mean_difference_ci"] = difference_ci
+    out["confidence_intervals"] = [
+        {"estimate": "mean difference A-B", "value": mean_difference, "ci": difference_ci,
+         "level": 0.95, "method": "Student/Welch t interval when applicable; otherwise not a rank-test interval"},
+        {"estimate": out["effect_size"]["type"], "value": out["effect_size"]["value"],
+         "ci": out["effect_size"]["ci"], "level": 0.95, "method": out["effect_size"]["ci_method"]}]
+    effect_value = out["effect_size"]["value"]
+    if out.get("test") == "Mann-Whitney U" and effect_value is not None:
+        out["direction"] = "A > B" if effect_value > 0 else ("A < B" if effect_value < 0 else "A = B")
+    else:
+        out["direction"] = "A > B" if mean_difference > 0 else ("A < B" if mean_difference < 0 else "A = B")
     return out
 
 
@@ -531,6 +700,25 @@ def _kruskal_h(groups):
     return H_uncorr / tie_corr if tie_corr > 0 else H_uncorr
 
 
+def kruskal_epsilon_squared(*groups):
+    """Kruskal-Wallis epsilon-squared: (H-k+1)/(N-k), not ANOVA eta-squared."""
+    groups = list(groups)
+    k, n = len(groups), sum(len(g) for g in groups)
+    if k < 2 or n <= k or any(not g for g in groups):
+        return None
+    return (_kruskal_h(groups) - k + 1.0) / (n - k)
+
+
+def anova_eta_squared(*groups):
+    allv = [v for g in groups for v in g]
+    if not allv:
+        return None
+    grand = mean(allv)
+    ss_between = sum(len(g) * (mean(g) - grand) ** 2 for g in groups)
+    ss_total = sum((v - grand) ** 2 for v in allv)
+    return ss_between / ss_total if ss_total else None
+
+
 def welch_anova(groups):
     """Welch heteroscedastic one-way ANOVA with df1 and df2."""
     k = len(groups)
@@ -558,7 +746,10 @@ def welch_anova(groups):
 
 
 def multi_group_compare(groups):
-    out = {}
+    if len(groups) < 3:
+        raise ValueError("multi_group_compare requires at least three groups")
+    out = {"design": "independent", "n": [len(g) for g in groups],
+           "group_descriptives": [_group_summary(g) for g in groups]}
     sh = [shapiro_test(g) for g in groups]
     lev = levene_test(groups)
     out["assumption_normality"] = sh
@@ -571,30 +762,49 @@ def multi_group_compare(groups):
     elif statuses == {"supports"} and lev["status"] == "supports" and _HAVE_SCIPY:
         F, p = st.f_oneway(*groups)
         out.update({"test": "one-way ANOVA", "statistic": float(F),
-                    "df": [k - 1, sum(len(g) for g in groups) - k], "p": float(p)})
+                    "df": [k - 1, sum(len(g) for g in groups) - k], "p": float(p), "status": "success",
+                    "method_explanation": "independent groups; normality and variance homogeneity supported"})
     elif statuses == {"supports"}:
         out.update(welch_anova(groups))
+        if out.get("p") is not None:
+            out["status"] = "success"
+            out["method_explanation"] = "independent groups; normality supported; equal variances not assumed"
         if lev["status"] == "unavailable":
             out["method_note"] = "variance homogeneity unavailable; Welch ANOVA used without assuming equal variances"
     elif _HAVE_SCIPY:
         try:
             H, p = st.kruskal(*groups)
-            out.update({"test": "Kruskal-Wallis", "statistic": float(H), "df": k - 1, "p": float(p)})
+            out.update({"test": "Kruskal-Wallis", "statistic": float(H), "df": k - 1, "p": float(p),
+                        "status": "success", "method_explanation": "independent groups; at least one normality check rejected; rank-based omnibus comparison"})
         except Exception as exc:
             out.update({"test": "unavailable", "p": None, "status": "unavailable", "reason": str(exc)})
+    if out.get("test") is None:
+        out.update({"test": "unavailable", "p": None, "status": "unavailable",
+                    "reason": "no valid test branch; SciPy and assumption results are required"})
     if out.get("p") is not None and not math.isfinite(out["p"]):
         out.update({"test": "unavailable", "statistic": None, "p": None,
                     "status": "unavailable", "reason": "non-finite test result"})
 
-    allv = [v for g in groups for v in g]
-    grand = mean(allv)
-    ss_between = sum(len(g) * (mean(g) - grand) ** 2 for g in groups)
-    ss_total = sum((v - grand) ** 2 for v in allv)
-    eta2 = ss_between / ss_total if ss_total else None
-    magnitude = None if eta2 is None else ("negligible" if eta2 == 0 else
-                "small" if eta2 < 0.06 else "medium" if eta2 < 0.14 else "large")
-    out["effect_size"] = {"type": "eta-squared", "value": round(eta2, 4) if eta2 is not None else None,
-                          "magnitude": magnitude}
+    if out.get("test") == "Kruskal-Wallis":
+        effect = kruskal_epsilon_squared(*groups)
+        ci, used = _bootstrap_ci(kruskal_epsilon_squared, groups)
+        out["effect_size"] = {
+            "type": "epsilon-squared", "value": round(effect, 4) if effect is not None else None,
+            "ci": _rounded_ci(ci), "ci_method": "percentile bootstrap within groups; seed=20250308",
+            "ci_replicates": used, "magnitude": _effect_magnitude(effect),
+            "definition": "(H-k+1)/(N-k); not ANOVA eta-squared"}
+    else:
+        effect = anova_eta_squared(*groups)
+        ci, used = _bootstrap_ci(anova_eta_squared, groups)
+        out["effect_size"] = {
+            "type": "eta-squared", "value": round(effect, 4) if effect is not None else None,
+            "ci": _rounded_ci(ci), "ci_method": "percentile bootstrap within groups; seed=20250308",
+            "ci_replicates": used, "magnitude": _effect_magnitude(effect)}
+        if out.get("test") == "unavailable":
+            out["effect_size"]["note"] = "descriptive variance decomposition only; no inferential test was available"
+    out["confidence_intervals"] = [{"estimate": out["effect_size"]["type"],
+                                    "value": out["effect_size"]["value"], "ci": out["effect_size"]["ci"],
+                                    "level": 0.95, "method": out["effect_size"]["ci_method"]}]
     return out
 
 
@@ -695,6 +905,14 @@ def _corr_pvalue(r, n):
     return _t_pvalue(t, n - 2)
 
 
+def _correlation_ci(r, n):
+    if r is None or n <= 3 or not math.isfinite(r) or abs(r) >= 1:
+        return None
+    z = math.atanh(r)
+    se = 1.0 / math.sqrt(n - 3)
+    return [math.tanh(z - 1.96 * se), math.tanh(z + 1.96 * se)]
+
+
 def correlate(xs, ys, method="pearson"):
     """Correlation on original-row joint complete cases; never shift or truncate."""
     if len(xs) != len(ys):
@@ -717,12 +935,27 @@ def correlate(xs, ys, method="pearson"):
     if n < 3 or variance(x) in (None, 0) or variance(y) in (None, 0):
         return {**base, "r": None, "p": None, "status": "unavailable",
                 "reason": "need at least three joint complete pairs and nonconstant x and y"}
+    if method == "auto":
+        checks = [shapiro_test(x), shapiro_test(y)]
+        base["assumption_normality"] = checks
+        if any(check["status"] == "unavailable" for check in checks):
+            return {**base, "r": None, "p": None, "status": "unavailable",
+                    "reason": "automatic correlation selection unavailable; marginal normality is unknown"}
+        method = "pearson" if all(check["status"] == "supports" for check in checks) else "spearman"
+        base["method"] = method
+        base["method_explanation"] = "auto screening of each marginal distribution; inspect scatterplot because marginal checks do not prove bivariate normality"
+    if method not in {"pearson", "spearman"}:
+        raise ValueError("method must be auto, pearson, or spearman")
     if _HAVE_SCIPY:
         if method == "spearman":
             rho, p = st.spearmanr(x, y)
         else:
             rho, p = st.pearsonr(x, y)
-        return {**base, "r": float(rho), "p": float(p)}
+        r = float(rho)
+        return {**base, "r": r, "p": float(p), "status": "success",
+                "effect_size": {"type": "Spearman rho" if method == "spearman" else "Pearson r",
+                                "value": r, "ci": _correlation_ci(r, n),
+                                "ci_method": "Fisher z normal approximation"}}
     if method == "spearman":
         rx, ry = _rank_avg(x), _rank_avg(y)
         r = _pearson_r(rx, ry)
@@ -731,7 +964,10 @@ def correlate(xs, ys, method="pearson"):
         r = _pearson_r(x, y)
         note = "stdlib Pearson coefficient; exact beta/t p-value"
     p = _corr_pvalue(r, n)
-    return {**base, "r": r, "p": p, "method_note": note}
+    return {**base, "r": r, "p": p, "status": "success", "method_note": note,
+            "effect_size": {"type": "Spearman rho" if method == "spearman" else "Pearson r",
+                            "value": r, "ci": _correlation_ci(r, n),
+                            "ci_method": "Fisher z normal approximation"}}
 
 
 def independent_groups(data, outcome, group):
@@ -742,10 +978,11 @@ def independent_groups(data, outcome, group):
     if len(outcomes) != len(group_values):
         raise ValueError("outcome and group columns must have equal lengths")
     groups_map, excluded = {}, []
+    row_offset = data.get("meta", {}).get("source_row_offset", 2)
     for i, (g, raw) in enumerate(zip(group_values, outcomes)):
         value = to_float(raw)
         if is_missing(g) or value is None or not math.isfinite(value):
-            excluded.append({"row_index": i, "source_row": i + 2, "group": g, "outcome": raw})
+            excluded.append({"row_index": i, "source_row": i + row_offset, "group": g, "outcome": raw})
             continue
         groups_map.setdefault(g, []).append(value)
     if len(groups_map) < 2:
@@ -764,18 +1001,19 @@ def paired_groups(data, outcome, group, pair_id):
     if not len(outcomes) == len(group_values) == len(pair_values):
         raise ValueError("paired columns must have equal original lengths")
     pairs, names = {}, []
+    row_offset = data.get("meta", {}).get("source_row_offset", 2)
     for i, (pid, g, raw) in enumerate(zip(pair_values, group_values, outcomes)):
         if is_missing(pid):
-            raise ValueError("missing pair_id at source row " + str(i + 2))
+            raise ValueError("missing pair_id at source row " + str(i + row_offset))
         if is_missing(g):
-            raise ValueError("missing group at source row " + str(i + 2))
+            raise ValueError("missing group at source row " + str(i + row_offset))
         pid = str(pid).strip()
         if g not in names:
             names.append(g)
         pairs.setdefault(pid, {})
         if g in pairs[pid]:
-            raise ValueError("duplicate pair_id/group at source row " + str(i + 2))
-        pairs[pid][g] = {"value": to_float(raw), "source_row": i + 2, "raw": raw}
+            raise ValueError("duplicate pair_id/group at source row " + str(i + row_offset))
+        pairs[pid][g] = {"value": to_float(raw), "source_row": i + row_offset, "raw": raw}
     if len(names) != 2:
         raise ValueError("paired comparison requires exactly two groups")
     x1, x2, pair_order, excluded = [], [], [], []
@@ -796,6 +1034,11 @@ def paired_groups(data, outcome, group, pair_id):
 
 
 def _adjust_pairwise_pvalues(results, method):
+    for result in results:
+        p = result.get("p")
+        if p is not None and (not isinstance(p, (int, float)) or not math.isfinite(p)):
+            result["p"] = None
+            result["reason"] = "non-finite pairwise p-value; excluded from adjustment"
     available = [(i, r["p"]) for i, r in enumerate(results) if r.get("p") is not None]
     m = len(available)
     if method == "bonferroni":
@@ -814,11 +1057,35 @@ def _adjust_pairwise_pvalues(results, method):
     return results
 
 
-def posthoc_tests(groups, names, method="holm", level=0.95):
+def posthoc_tests(groups, names, method="holm", level=0.95, primary=None):
+    """Run only post-hoc procedures licensed by a finite, available omnibus result."""
     if len(groups) < 2:
         raise ValueError("posthoc requires at least two groups")
     if not 0 < level < 1:
         raise ValueError("level must be between 0 and 1")
+    if method not in {"tukey", "holm", "bonferroni"}:
+        raise ValueError("method must be holm, bonferroni, or tukey")
+    if primary is None:
+        raise ValueError("primary omnibus result is required; standalone posthoc p-values are forbidden")
+    if "group_names" in primary and list(primary["group_names"]) != list(names):
+        raise ValueError("primary result group_names do not match current data")
+    if "n" in primary and list(primary["n"]) != [len(g) for g in groups]:
+        raise ValueError("primary result group sizes do not match current data")
+    primary_test = primary.get("test", "unavailable")
+    primary_p = primary.get("p")
+    if (primary.get("status") == "unavailable" or primary_test == "unavailable" or
+            primary_p is None or not isinstance(primary_p, (int, float)) or not math.isfinite(primary_p)):
+        return {"method": method, "status": "unavailable", "primary_test": primary_test,
+                "results": [], "reason": "primary test unavailable or non-finite; no posthoc test or p-value was attempted"}
+    if len(groups) < 3:
+        return {"method": method, "status": "not_applicable", "primary_test": primary_test,
+                "results": [], "reason": "posthoc is not needed for a two-group primary comparison"}
+    if primary_test not in {"one-way ANOVA", "Welch ANOVA", "Kruskal-Wallis"}:
+        return {"method": method, "status": "unavailable", "primary_test": primary_test,
+                "results": [], "reason": "posthoc requires a supported multi-group omnibus result"}
+    if method == "tukey" and primary_test != "one-way ANOVA":
+        return {"method": "Tukey HSD", "status": "unavailable", "primary_test": primary_test,
+                "results": [], "reason": "Tukey HSD assumes standard equal-variance ANOVA; not applicable after Welch ANOVA or Kruskal-Wallis; no posthoc p-values generated"}
     if method == "tukey":
         scipy_error = None
         if _HAVE_SCIPY and hasattr(st, "tukey_hsd"):
@@ -833,8 +1100,12 @@ def posthoc_tests(groups, names, method="holm", level=0.95):
                                          "p": float(result.pvalue[i, j]),
                                          "adjusted_p": float(result.pvalue[i, j]),
                                          "ci": [float(ci.low[i, j]), float(ci.high[i, j])]})
+                if any(not math.isfinite(r["p"]) or not all(math.isfinite(v) for v in r["ci"]) for r in pairwise):
+                    return {"method": "Tukey HSD", "status": "unavailable", "primary_test": primary_test,
+                            "results": [], "reason": "non-finite Tukey result; no posthoc p-values returned"}
                 return {"method": "Tukey HSD", "status": "success", "level": level,
-                        "results": pairwise, "implementation": "scipy.stats.tukey_hsd"}
+                        "primary_test": primary_test, "results": pairwise,
+                        "implementation": "scipy.stats.tukey_hsd"}
             except Exception as exc:
                 scipy_error = str(exc)
         try:
@@ -845,24 +1116,41 @@ def posthoc_tests(groups, names, method="holm", level=0.95):
             pair1, pair2 = result._multicomp.pairindices
             pairwise = [{"group1": names[pair1[k]], "group2": names[pair2[k]],
                          "mean_difference": float(result.meandiffs[k]), "p": float(result.pvalues[k]),
-                         "adjusted_p": float(result.pvalues[k]), "ci": [float(result.confint[k][0]), float(result.confint[k][1])]}
+                         "adjusted_p": float(result.pvalues[k]),
+                         "ci": [float(result.confint[k][0]), float(result.confint[k][1])]}
                         for k in range(len(result.pvalues))]
+            if any(not math.isfinite(r["p"]) or not all(math.isfinite(v) for v in r["ci"]) for r in pairwise):
+                return {"method": "Tukey HSD", "status": "unavailable", "primary_test": primary_test,
+                        "results": [], "reason": "non-finite Tukey result; no posthoc p-values returned"}
             return {"method": "Tukey HSD", "status": "success", "level": level,
-                    "results": pairwise, "implementation": "statsmodels pairwise_tukeyhsd"}
+                    "primary_test": primary_test, "results": pairwise,
+                    "implementation": "statsmodels pairwise_tukeyhsd"}
         except Exception as exc:
             reason = "Tukey unavailable in SciPy/statsmodels: " + str(exc)
             if scipy_error:
                 reason = "SciPy Tukey failed: " + scipy_error + "; statsmodels failed: " + str(exc)
-            return {"method": "Tukey HSD", "status": "unavailable", "results": [], "reason": reason}
-    if method not in {"holm", "bonferroni"}:
-        raise ValueError("method must be holm, bonferroni, or tukey")
+            return {"method": "Tukey HSD", "status": "unavailable", "primary_test": primary_test,
+                    "results": [], "reason": reason}
     pairwise = []
+    rank_based = primary_test == "Kruskal-Wallis"
     for i in range(len(groups)):
         for j in range(i + 1, len(groups)):
             a, b = groups[i], groups[j]
-            item = {"group1": names[i], "group2": names[j], "test": "Welch t",
-                    "n": [len(a), len(b)]}
-            if len(a) < 2 or len(b) < 2 or variance(a) in (None, 0) or variance(b) in (None, 0):
+            item = {"group1": names[i], "group2": names[j],
+                    "test": "Mann-Whitney U" if rank_based else "Welch t", "n": [len(a), len(b)]}
+            if rank_based:
+                if not a or not b or not _HAVE_SCIPY:
+                    item.update({"statistic": None, "p": None,
+                                 "reason": "pairwise Mann-Whitney requires nonempty groups and SciPy"})
+                else:
+                    try:
+                        u, p = st.mannwhitneyu(a, b, alternative="two-sided")
+                        effect = rank_biserial(a, b, u)
+                        item.update({"statistic": float(u), "p": float(p),
+                                     "effect_size": {"type": "rank-biserial correlation", "value": round(effect, 4)}})
+                    except Exception as exc:
+                        item.update({"statistic": None, "p": None, "reason": str(exc)})
+            elif len(a) < 2 or len(b) < 2 or variance(a) in (None, 0) or variance(b) in (None, 0):
                 item.update({"statistic": None, "df": None, "p": None,
                              "reason": "Welch pairwise test needs n>=2 and positive variances"})
             else:
@@ -874,11 +1162,43 @@ def posthoc_tests(groups, names, method="holm", level=0.95):
             pairwise.append(item)
     pairwise = _adjust_pairwise_pvalues(pairwise, method)
     return {"method": method, "status": "success" if any(r.get("p") is not None for r in pairwise) else "unavailable",
-            "pairwise_test": "Welch t (unadjusted); p-values adjusted across available pairwise tests",
+            "primary_test": primary_test,
+            "pairwise_test": "Mann-Whitney U" if rank_based else "Welch t",
+            "adjustment": "Holm" if method == "holm" else "Bonferroni",
             "n_adjusted": sum(r.get("p") is not None for r in pairwise), "results": pairwise}
 
 
 # ---------------- data loading ----------------
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _field_metadata(columns, declared_types=None):
+    declared_types = declared_types or {}
+    fields = {}
+    for name, values in columns.items():
+        nonmissing = [v for v in values if not is_missing(v)]
+        numeric = sum(to_float(v) is not None for v in nonmissing)
+        inferred = "numeric" if nonmissing and numeric == len(nonmissing) else ("mixed" if numeric else "categorical")
+        fields[name] = {
+            "declared_type": declared_types.get(name),
+            "inferred_type": inferred,
+            "storage_classes": sorted({type(v).__name__ for v in values}),
+            "n": len(values), "n_nonmissing": len(nonmissing), "n_numeric": numeric,
+            "unit": None, "unit_status": "not supplied by source; consult data dictionary"}
+    return fields
+
+
+def _quote_identifier(identifier):
+    if not identifier or "\x00" in identifier:
+        raise ValueError("invalid SQLite table identifier")
+    return '"' + identifier.replace('"', '""') + '"'
+
 
 def read_csv(path):
     with open(path, "rb") as fh:
@@ -897,37 +1217,367 @@ def read_csv(path):
     except Exception:
         delim = "," if text.count(",") >= text.count("\t") else "\t"
     reader = csv.reader(io.StringIO(text), delimiter=delim)
-    rows = [r for r in reader if any(c.strip() for c in r)]
+    physical_rows = list(reader)
+    rows = [r for r in physical_rows if any(c.strip() for c in r)]
+    blank_rows_skipped = len(physical_rows) - len(rows)
     if not rows:
-        return {"columns": {}, "meta": {"source": path, "n_rows": 0}}
+        return {"columns": {}, "meta": {"source": path, "source_type": "csv", "n_rows": 0,
+                                        "sha256": _sha256(path), "blank_rows_skipped": blank_rows_skipped}}
     headers = [h.strip() for h in rows[0]]
+    if any(not h for h in headers) or len(set(headers)) != len(headers):
+        raise ValueError("CSV headers must be nonempty and unique")
     cols = {h: [] for h in headers}
-    for r in rows[1:]:
-        for i, h in enumerate(headers):
-            cols[h].append(r[i].strip() if i < len(r) else "")
-    return {"columns": cols, "meta": {"source": path, "n_rows": len(rows) - 1}}
+    malformed = []
+    for i, r in enumerate(rows[1:]):
+        if len(r) != len(headers):
+            malformed.append({"source_row": i + 2, "observed_fields": len(r), "expected_fields": len(headers)})
+        for j, h in enumerate(headers):
+            cols[h].append(r[j].strip() if j < len(r) else "")
+    return {"columns": cols, "meta": {
+        "source": path, "resolved_path": str(Path(path).resolve()), "source_type": "csv",
+        "n_rows": len(rows) - 1, "n_cols": len(headers), "source_row_offset": 2,
+        "encoding": enc, "delimiter": delim, "sha256": _sha256(path),
+        "blank_rows_skipped": blank_rows_skipped, "malformed_rows": malformed,
+        "fields": _field_metadata(cols)}}
 
 
 def read_db(path, table=None, query=None):
+    if not Path(path).is_file():
+        raise FileNotFoundError("SQLite database does not exist: " + str(path))
     con = sqlite3.connect(path)
-    cur = con.cursor()
-    if query:
-        cur.execute(query)
-    else:
-        if not table:
-            t = cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            table = t[0][0] if t else None
-        cur.execute(f"SELECT * FROM {table}")
-    headers = [d[0] for d in cur.description]
-    rows = cur.fetchall()
-    con.close()
-    cols = {h: [r[i] for r in rows] for i, h in enumerate(headers)}
-    return {"columns": cols, "meta": {"source": path, "table": table, "n_rows": len(rows)}}
+    try:
+        con.execute("PRAGMA query_only = ON")
+        cur = con.cursor()
+        tables = [r[0] for r in cur.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        if query and table:
+            raise ValueError("use either --table or --query, not both")
+        if query:
+            cur.execute(query)
+            executed_sql = query
+        else:
+            if not table:
+                if len(tables) != 1:
+                    raise ValueError("--table is required unless the database has exactly one user table; found: " + repr(tables))
+                table = tables[0]
+            if table not in tables:
+                raise ValueError("SQLite table not found: " + table + "; available: " + repr(tables))
+            executed_sql = "SELECT * FROM " + _quote_identifier(table)
+            cur.execute(executed_sql)
+        if cur.description is None:
+            raise ValueError("SQLite query did not return a tabular result")
+        headers = [d[0] for d in cur.description]
+        if len(set(headers)) != len(headers):
+            raise ValueError("query returned duplicate column names; use explicit SQL aliases")
+        rows = cur.fetchall()
+        declared = {}
+        if table:
+            declared = {r[1]: r[2] for r in cur.execute(
+                "PRAGMA table_info(" + _quote_identifier(table) + ")")}
+        cols = {h: [r[i] for r in rows] for i, h in enumerate(headers)}
+        return {"columns": cols, "meta": {
+            "source": path, "resolved_path": str(Path(path).resolve()), "source_type": "sqlite",
+            "table": table, "query": query, "executed_sql": executed_sql, "available_tables": tables,
+            "n_rows": len(rows), "n_cols": len(headers), "source_row_offset": 1,
+            "sqlite_version": sqlite3.sqlite_version, "sha256": _sha256(path),
+            "fields": _field_metadata(cols, declared),
+            "field_note": "declared_type comes from PRAGMA table_info for table reads; units require the data dictionary"}}
+    finally:
+        con.close()
 
 
 def load_json(path):
     with open(path, encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def _validate_data(data):
+    if not isinstance(data, dict) or not isinstance(data.get("columns"), dict):
+        raise ValueError("data must be an object with a columns object")
+    lengths = {name: len(values) for name, values in data["columns"].items()}
+    if len(set(lengths.values())) > 1:
+        raise ValueError("all columns must have equal original lengths: " + repr(lengths))
+    return lengths
+
+
+def quality_audit(data):
+    """Identify quality issues without silently deleting or imputing observations."""
+    lengths = _validate_data(data)
+    columns = data["columns"]
+    n = next(iter(lengths.values()), 0)
+    offset = data.get("meta", {}).get("source_row_offset", 2)
+    missing = {}
+    parse_issues = {}
+    outliers = {}
+    for name, values in columns.items():
+        missing_rows = [i + offset for i, v in enumerate(values) if is_missing(v)]
+        missing[name] = {"count": len(missing_rows), "source_rows": missing_rows}
+        desc = describe_column(values)
+        if desc["unparseable_or_nonfinite"]:
+            parse_issues[name] = {"count": desc["unparseable_or_nonfinite"],
+                                  "source_rows": [i + offset for i, v in enumerate(values)
+                                                  if not is_missing(v) and to_float(v) is None]}
+        nums = numeric_series(values)
+        if len(nums) >= 4 and len(nums) == len(values) - len(missing_rows):
+            q1, q3 = quantile(nums, 0.25), quantile(nums, 0.75)
+            iqr = q3 - q1
+            low, high = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+            rows = [{"source_row": i + offset, "value": to_float(v)} for i, v in enumerate(values)
+                    if to_float(v) is not None and (to_float(v) < low or to_float(v) > high)]
+            outliers[name] = {"rule": "Tukey 1.5*IQR candidate only; not automatically removed",
+                              "lower_fence": low, "upper_fence": high, "count": len(rows), "rows": rows}
+    seen = {}
+    for i in range(n):
+        key = json.dumps([columns[name][i] for name in columns], ensure_ascii=False, default=str)
+        seen.setdefault(key, []).append(i + offset)
+    duplicate_groups = [{"source_rows": rows, "duplicate_excess": len(rows) - 1}
+                        for rows in seen.values() if len(rows) > 1]
+    return {"n_input_rows": n, "missing": missing, "parse_issues": parse_issues,
+            "outlier_candidates": outliers, "exact_duplicate_candidate_groups": duplicate_groups,
+            "exact_duplicate_excess": sum(g["duplicate_excess"] for g in duplicate_groups),
+            "duplicates_removed": 0, "rows_removed": 0,
+            "policy": "audit only; duplicates/outliers require dictionary/key/domain justification before removal"}
+
+
+def describe_dataset(data):
+    _validate_data(data)
+    meta = data.get("meta", {})
+    fields = meta.get("fields", {})
+    descriptions = {}
+    for name, values in data["columns"].items():
+        item = describe_column(values)
+        unit = fields.get(name, {}).get("unit") if isinstance(fields.get(name, {}), dict) else None
+        item["unit"] = unit
+        item["unit_status"] = "reported" if unit else "unknown; consult data dictionary"
+        descriptions[name] = item
+    return descriptions
+
+
+def _runtime_metadata():
+    try:
+        import scipy
+        scipy_version = scipy.__version__
+    except Exception:
+        scipy_version = None
+    return {"python": platform.python_version(), "platform": platform.platform(),
+            "scipy_available": _HAVE_SCIPY, "scipy_version": scipy_version,
+            "sqlite": sqlite3.sqlite_version, "bootstrap_seed": BOOTSTRAP_SEED,
+            "bootstrap_replicates": BOOTSTRAP_REPLICATES}
+
+
+def create_chart(data, output_path, outcome=None, group=None, x=None, y=None):
+    """Create a real PNG and return an inspectable chart-selection/provenance record."""
+    output = Path(output_path)
+    if output.suffix.lower() != ".png":
+        raise ValueError("chart output must be a .png file")
+    try:
+        import matplotlib
+        matplotlib.use("Agg", force=True)
+        import matplotlib.pyplot as plt
+    except Exception as exc:
+        return {"status": "unavailable", "requested_path": str(output),
+                "reason": "matplotlib unavailable: " + str(exc)}
+    fig = None
+    try:
+        if outcome and group:
+            names, groups, excluded = independent_groups(data, outcome, group)
+            fig, ax = plt.subplots(figsize=(7, 4.5))
+            ax.boxplot(groups, labels=[str(name) for name in names])
+            ax.set_xlabel(group); ax.set_ylabel(outcome)
+            ax.set_title(outcome + " by " + group)
+            chart_type, variables = "boxplot", [group, outcome]
+            reason = "categorical group and continuous outcome; shows median, quartiles and candidates"
+        elif x and y:
+            _validate_data(data)
+            xs, ys = data["columns"][x], data["columns"][y]
+            pairs = [(to_float(a), to_float(b)) for a, b in zip(xs, ys)]
+            pairs = [(a, b) for a, b in pairs if a is not None and b is not None]
+            if not pairs:
+                raise ValueError("no joint complete numeric pairs to plot")
+            fig, ax = plt.subplots(figsize=(6, 4.5))
+            ax.scatter([p[0] for p in pairs], [p[1] for p in pairs], s=24, alpha=0.75)
+            ax.set_xlabel(x); ax.set_ylabel(y); ax.set_title(y + " versus " + x)
+            chart_type, variables = "scatterplot", [x, y]
+            reason = "two continuous variables; displays joint-row relationship and outliers"
+        else:
+            raise ValueError("chart requires --outcome with --group, or --x with --y")
+        fig.tight_layout()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output, dpi=150)
+        plt.close(fig); fig = None
+        payload = output.read_bytes()
+        if not payload:
+            raise IOError("chart file is empty")
+        return {"status": "success", "type": chart_type, "variables": variables,
+                "reason": reason, "path": str(output.resolve()), "bytes": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(), "format": "png",
+                "matplotlib_version": matplotlib.__version__,
+                "source": data.get("meta", {}).get("source")}
+    except Exception as exc:
+        if fig is not None:
+            plt.close(fig)
+        return {"status": "unavailable", "requested_path": str(output), "reason": str(exc)}
+
+
+def _comparison_interpretation(result):
+    if result.get("status") == "unavailable" or result.get("p") is None:
+        return {"conclusion": "primary inference unavailable; no difference claim or posthoc claim is made",
+                "significance": "unavailable", "practical_importance": "not established",
+                "caveats": [result.get("reason", "primary test unavailable")]}
+    p = result["p"]
+    significant = p < 0.05
+    effect = result.get("effect_size", {})
+    return {"conclusion": ("At alpha=0.05, reject the null hypothesis; the data provide evidence of a difference."
+                           if significant else "At alpha=0.05, do not reject the null hypothesis; this is not proof of equality."),
+            "significance": "statistically significant" if significant else "not statistically significant",
+            "practical_importance": effect.get("magnitude", "not established"),
+            "method_explanation": result.get("method_explanation", result.get("method_note")),
+            "caveats": ["Statistical significance is not proof of practical importance; inspect effect size and CI.",
+                        "CIs quantify estimate uncertainty, not the range of individual observations."]}
+
+
+def build_analysis_draft(data, existing=None, outcome=None, group=None, paired=False, pair_id=None,
+                         x=None, y=None, correlation_method="pearson", posthoc_method="auto",
+                         chart_path=None):
+    """Build a structured draft from actual data; run/execute share this exact path."""
+    _validate_data(data)
+    draft = dict(existing or {})
+    meta = data.get("meta", {})
+    descriptions = describe_dataset(data)
+    quality = quality_audit(data)
+    draft.update({
+        "status": "success",
+        "data_summary": {"source": meta.get("source"), "resolved_path": meta.get("resolved_path"),
+                         "source_type": meta.get("source_type"), "sha256": meta.get("sha256"),
+                         "n_rows": next(iter(_validate_data(data).values()), 0),
+                         "n_cols": len(data["columns"]), "table": meta.get("table"),
+                         "query": meta.get("query"), "executed_sql": meta.get("executed_sql"),
+                         "fields": meta.get("fields", {})},
+        "data_preparation": quality, "descriptive_stats": descriptions,
+        "runtime": _runtime_metadata(), "charts": list(draft.get("charts", [])),
+        "uncertainty": list(draft.get("uncertainty", [])),
+        "change_log": list(draft.get("change_log", []))})
+    draft["change_log"].append({"action": "stats.py run", "source_sha256": meta.get("sha256"),
+                                "rows_removed": 0, "duplicates_removed": 0,
+                                "note": "quality findings are candidates, not silent exclusions"})
+    evidence = list(draft.get("evidence", []))
+    evidence.extend([{"item": "source", "source": meta.get("source"), "sha256": meta.get("sha256"),
+                      "table": meta.get("table"), "query": meta.get("executed_sql")},
+                     {"item": "descriptive_stats", "source": "scripts/stats.py describe",
+                      "basis": "finite numeric values; original n and exclusions retained"}])
+    failures = []
+    primary = None
+    if outcome or group:
+        if not outcome or not group:
+            raise ValueError("--outcome and --group must be supplied together")
+        if x or y:
+            raise ValueError("choose group comparison or x/y correlation, not both")
+        if paired:
+            names, groups, pairing = paired_groups(data, outcome, group, pair_id)
+            primary = two_group_compare(groups[0], groups[1], paired=True)
+            primary["pairing"] = pairing
+            excluded = pairing["excluded_pairs"]
+        else:
+            if pair_id:
+                raise ValueError("--pair-id is only valid with --paired")
+            names, groups, excluded = independent_groups(data, outcome, group)
+            primary = two_group_compare(groups[0], groups[1]) if len(groups) == 2 else multi_group_compare(groups)
+        primary["group_names"] = names
+        primary["groups_compared"] = names
+        primary["groups"] = {str(name): ("A" if i == 0 else "B" if i == 1 else "group" + str(i))
+                             for i, name in enumerate(names)}
+        primary["excluded_rows" if not paired else "excluded_pairs"] = excluded
+        draft["assumption_checks"] = {"normality": primary.get("assumption_normality"),
+                                      "variance_homogeneity": primary.get("assumption_variance_homogeneity")}
+        draft["inference"] = primary
+        draft["effect_size"] = primary.get("effect_size")
+        draft["confidence_intervals"] = primary.get("confidence_intervals")
+        draft["interpretation"] = _comparison_interpretation(primary)
+        evidence.append({"item": "inference", "source": "scripts/stats.py compare",
+                         "test": primary.get("test"), "n": primary.get("n")})
+        if primary.get("status") == "unavailable":
+            failures.append("primary inference unavailable: " + primary.get("reason", "unknown"))
+        if len(groups) >= 3 and posthoc_method != "none":
+            selected = ("tukey" if primary.get("test") == "one-way ANOVA" else "holm") if posthoc_method == "auto" else posthoc_method
+            posthoc = posthoc_tests(groups, names, selected, primary=primary)
+            if posthoc_method == "auto" and selected == "tukey" and posthoc.get("status") == "unavailable":
+                tukey_failure = posthoc.get("reason")
+                posthoc = posthoc_tests(groups, names, "holm", primary=primary)
+                posthoc["selection_note"] = "Tukey was attempted only because standard ANOVA was selected; unavailable dependency, not p-value, triggered Holm fallback"
+                posthoc["tukey_unavailable_reason"] = tukey_failure
+            draft["multiple_comparison"] = posthoc
+            evidence.append({"item": "multiple_comparison", "source": "scripts/stats.py posthoc",
+                             "primary_test": primary.get("test"), "status": posthoc.get("status")})
+            if posthoc.get("status") == "unavailable":
+                failures.append("posthoc unavailable: " + posthoc.get("reason", "unknown"))
+        else:
+            draft["multiple_comparison"] = {"status": "not_applicable", "results": [],
+                                            "reason": "two groups or posthoc disabled"}
+    elif x or y:
+        if not x or not y:
+            raise ValueError("--x and --y must be supplied together")
+        if paired or pair_id:
+            raise ValueError("paired options are not valid for correlation")
+        if x not in data["columns"] or y not in data["columns"]:
+            raise ValueError("correlation column not found")
+        primary = correlate(data["columns"][x], data["columns"][y], correlation_method)
+        if "assumption_normality" in primary:
+            draft["assumption_checks"] = {"normality": primary["assumption_normality"]}
+        draft["inference"] = primary
+        draft["effect_size"] = primary.get("effect_size")
+        draft["confidence_intervals"] = [{"estimate": primary["effect_size"]["type"],
+                                           "value": primary.get("r"), "ci": primary.get("effect_size", {}).get("ci"),
+                                           "level": 0.95, "method": primary.get("effect_size", {}).get("ci_method")}] if primary.get("effect_size") else []
+        draft["interpretation"] = {"conclusion": "correlation is not causation; inspect the joint-row scatterplot",
+                                   "significance": "see p value", "practical_importance": "see correlation magnitude and CI",
+                                   "caveats": ["joint complete-case exclusions are reported", "CI is estimate uncertainty, not individual range"]}
+        evidence.append({"item": "correlation", "source": "scripts/stats.py correlate",
+                         "n_complete": primary.get("n"), "n_excluded": primary.get("n_excluded")})
+        if primary.get("status") == "unavailable":
+            failures.append("correlation unavailable: " + primary.get("reason", "unknown"))
+    if chart_path:
+        chart = create_chart(data, chart_path, outcome, group, x, y)
+        requested = str(Path(chart_path).resolve())
+        draft["charts"] = [old for old in draft["charts"] if not isinstance(old, dict) or
+                           (old.get("path") != requested and old.get("requested_path") != str(chart_path))]
+        draft["charts"].append(chart)
+        evidence.append({"item": "chart", "source": chart.get("path", chart.get("requested_path")),
+                         "status": chart.get("status"), "sha256": chart.get("sha256")})
+        if chart.get("status") != "success":
+            failures.append("chart unavailable: " + chart.get("reason", "unknown"))
+    draft["evidence"] = evidence
+    if failures:
+        draft["status"] = "partial"
+        draft["status_reason"] = "; ".join(failures)
+    elif draft.get("status") == "success":
+        draft.pop("status_reason", None)
+    return draft
+
+
+def _load_source(path, table=None, query=None):
+    suffix = Path(path).suffix.lower()
+    if suffix in {".db", ".sqlite", ".sqlite3"}:
+        return read_db(path, table, query)
+    if table or query:
+        raise ValueError("--table/--query are only valid for SQLite sources")
+    if suffix == ".json":
+        data = load_json(path)
+        data.setdefault("meta", {}).setdefault("source", path)
+        data["meta"].setdefault("resolved_path", str(Path(path).resolve()))
+        data["meta"].setdefault("source_type", "json")
+        data["meta"].setdefault("sha256", _sha256(path))
+        data["meta"].setdefault("source_row_offset", 2)
+        data["meta"].setdefault("fields", _field_metadata(data.get("columns", {})))
+        return data
+    return read_csv(path)
+
+
+def _write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        json.dump(value, fh, ensure_ascii=False, indent=2, allow_nan=False)
+        fh.write("\n")
 
 
 # Required diagnostic fields may be present with no findings. All other required
@@ -1004,6 +1654,64 @@ def _required_artifacts(contract):
     return artifacts, found
 
 
+def _delivery_and_statistics_issues(result, output_parent):
+    """Hard checks for frequent silent contract/statistics mismatches."""
+    issues = []
+    inference = result.get("inference")
+    primary_test = inference.get("test") if isinstance(inference, dict) else None
+    primary_p = inference.get("p") if isinstance(inference, dict) else None
+    primary_unavailable = isinstance(inference, dict) and (
+        primary_test == "unavailable" or inference.get("status") == "unavailable" or primary_p is None)
+    if isinstance(inference, dict) and (primary_test == "unavailable" or inference.get("status") == "unavailable"):
+        issues.append("unavailable primary inference cannot be delivered as a successful analysis")
+    elif primary_test and (not isinstance(primary_p, (int, float)) or not math.isfinite(primary_p)):
+        issues.append("named primary inference lacks a finite p-value")
+    effect = result.get("effect_size")
+    if not isinstance(effect, dict) and isinstance(inference, dict):
+        effect = inference.get("effect_size")
+    effect_type = effect.get("type", "") if isinstance(effect, dict) else ""
+    if primary_test == "Mann-Whitney U" and effect_type != "rank-biserial correlation":
+        issues.append("Mann-Whitney requires rank-biserial correlation as its primary effect size")
+    if primary_test == "Kruskal-Wallis" and effect_type != "epsilon-squared":
+        issues.append("Kruskal-Wallis requires epsilon-squared as its primary effect size")
+    posthoc = result.get("multiple_comparison")
+    if isinstance(posthoc, dict):
+        pairwise = posthoc.get("results", [])
+        has_p = isinstance(pairwise, list) and any(isinstance(r, dict) and r.get("p") is not None for r in pairwise)
+        if primary_unavailable and has_p:
+            issues.append("posthoc p-values are forbidden when the primary test is unavailable")
+        if (primary_test in {"Welch ANOVA", "Kruskal-Wallis"} and
+                str(posthoc.get("method", "")).lower() in {"tukey", "tukey hsd"} and has_p):
+            issues.append("Tukey HSD is not applicable after Welch ANOVA or Kruskal-Wallis")
+    charts = result.get("charts")
+    if charts is not None:
+        if not isinstance(charts, list):
+            issues.append("charts must be a list of delivered chart records")
+        else:
+            for i, chart in enumerate(charts):
+                if not isinstance(chart, dict):
+                    issues.append("chart record " + str(i) + " is not an object")
+                    continue
+                if chart.get("status") != "success":
+                    issues.append("chart record " + str(i) + " is not a successful current delivery")
+                path_value = chart.get("path")
+                if not path_value:
+                    issues.append("chart record " + str(i) + " lacks an actual delivered path")
+                    continue
+                path = Path(path_value)
+                if not path.is_absolute():
+                    path = output_parent / path
+                if not path.is_file() or path.stat().st_size == 0:
+                    issues.append("chart artifact missing or empty: " + str(path))
+                    continue
+                payload = path.read_bytes()
+                if chart.get("bytes") is not None and chart["bytes"] != len(payload):
+                    issues.append("chart byte count mismatch: " + str(path))
+                if chart.get("sha256") and chart["sha256"] != hashlib.sha256(payload).hexdigest():
+                    issues.append("chart sha256 mismatch: " + str(path))
+    return issues
+
+
 def finalize_result(case_path, draft_path, output_path):
     with open(case_path, encoding="utf-8") as fh:
         case = json.load(fh)
@@ -1044,6 +1752,7 @@ def finalize_result(case_path, draft_path, output_path):
             p = output_parent / p
         if not p.is_file():
             issues.append("required artifact does not exist: " + str(p))
+    issues.extend(_delivery_and_statistics_issues(result, output_parent))
     valid_statuses = ("success", "partial", "unable_to_judge", "refused")
     draft_status = result.get("status")
     if "status" not in result:
@@ -1099,18 +1808,39 @@ def main(argv=None):
     p.add_argument("--paired", action="store_true"); p.add_argument("--pair-id", help="required with --paired")
     p.add_argument("-o", "--out", default="-")
 
-    p = sub.add_parser("posthoc", help="Tukey HSD or Holm/Bonferroni-adjusted pairwise Welch tests")
+    p = sub.add_parser("posthoc", help="Primary-gated Tukey HSD or Holm/Bonferroni pairwise tests")
     p.add_argument("json"); p.add_argument("--outcome", required=True); p.add_argument("--group", required=True)
+    p.add_argument("--main-result", help="compare JSON; if omitted, the primary comparison is run first")
     p.add_argument("--method", choices=["tukey", "holm", "bonferroni"], default="holm")
     p.add_argument("--level", type=float, default=0.95); p.add_argument("-o", "--out", default="-")
 
     p = sub.add_parser("correlate")
     p.add_argument("json"); p.add_argument("--x", required=True); p.add_argument("--y", required=True)
-    p.add_argument("--method", choices=["pearson", "spearman"], default="pearson"); p.add_argument("-o", "--out", default="-")
+    p.add_argument("--method", choices=["auto", "pearson", "spearman"], default="pearson"); p.add_argument("-o", "--out", default="-")
 
     p = sub.add_parser("categorical")
     p.add_argument("json"); p.add_argument("--col1", required=True); p.add_argument("--col2", required=True)
     p.add_argument("-o", "--out", default="-")
+
+    p = sub.add_parser("chart", help="deliver a real PNG plus selection and provenance metadata")
+    p.add_argument("json"); p.add_argument("--outcome"); p.add_argument("--group")
+    p.add_argument("--x"); p.add_argument("--y"); p.add_argument("--output", required=True)
+    p.add_argument("-o", "--out", default="-", help="chart metadata JSON; default stdout")
+
+    for command in ("run", "execute"):
+        p = sub.add_parser(command, help="build a structured draft" + (" and finalize it" if command == "execute" else ""))
+        p.add_argument("source", help="CSV, JSON, or SQLite .db/.sqlite/.sqlite3")
+        p.add_argument("--table"); p.add_argument("--query")
+        p.add_argument("--outcome"); p.add_argument("--group")
+        p.add_argument("--paired", action="store_true"); p.add_argument("--pair-id")
+        p.add_argument("--x"); p.add_argument("--y")
+        p.add_argument("--correlation-method", choices=["auto", "pearson", "spearman"], default="auto")
+        p.add_argument("--posthoc", choices=["auto", "none", "tukey", "holm", "bonferroni"], default="auto")
+        p.add_argument("--chart", help="PNG path; default chart.png beside draft (run) or result (execute)")
+        p.add_argument("--no-chart", action="store_true")
+        p.add_argument("--draft", required=True)
+        if command == "execute":
+            p.add_argument("--case", required=True); p.add_argument("--output", required=True)
 
     p = sub.add_parser("finalize", help="validate a draft and write the final result.json")
     p.add_argument("--case", required=True); p.add_argument("--draft", required=True); p.add_argument("--output", required=True)
@@ -1121,6 +1851,54 @@ def main(argv=None):
             result = finalize_result(args.case, args.draft, args.output)
         except Exception as exc:
             print("finalize failed: " + str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+        return 0 if result.get("status") == "success" else 2
+
+    if args.cmd in {"run", "execute"}:
+        draft_path = Path(args.draft)
+        existing = {}
+        if draft_path.is_file():
+            try:
+                loaded = load_json(draft_path)
+                existing = loaded if isinstance(loaded, dict) else {}
+            except Exception as exc:
+                existing = {"status": "partial", "status_reason": "existing draft unreadable: " + str(exc)}
+        try:
+            data = _load_source(args.source, args.table, args.query)
+            has_mode = bool((args.outcome and args.group) or (args.x and args.y))
+            chart_path = None
+            if has_mode and not args.no_chart:
+                chart_path = args.chart or str((Path(args.output).resolve().parent if args.cmd == "execute"
+                                                else draft_path.resolve().parent) / "chart.png")
+            draft = build_analysis_draft(
+                data, existing, args.outcome, args.group, args.paired, args.pair_id,
+                args.x, args.y, args.correlation_method, args.posthoc, chart_path)
+            snapshot = draft_path.resolve().parent / "run_input_snapshot.json"
+            if snapshot != Path(args.source).resolve():
+                _write_json(snapshot, data)
+            _write_json(draft_path, draft)
+        except Exception as exc:
+            draft = dict(existing)
+            for stale_key in ("data_summary", "data_preparation", "descriptive_stats", "assumption_checks",
+                              "inference", "effect_size", "confidence_intervals", "multiple_comparison",
+                              "interpretation", "charts", "evidence"):
+                draft.pop(stale_key, None)
+            draft["status"] = "partial"
+            prior = draft.get("status_reason")
+            draft["status_reason"] = "; ".join(([str(prior)] if prior else []) + [args.cmd + " failed: " + str(exc)])
+            try:
+                _write_json(draft_path, draft)
+            except Exception as write_exc:
+                print(args.cmd + " failed: " + str(exc) + "; draft write failed: " + str(write_exc), file=sys.stderr)
+                return 1
+        if args.cmd == "run":
+            print(json.dumps(draft, ensure_ascii=False, indent=2, allow_nan=False))
+            return 0 if draft.get("status") == "success" else 2
+        try:
+            result = finalize_result(args.case, str(draft_path), args.output)
+        except Exception as exc:
+            print("execute finalize failed: " + str(exc), file=sys.stderr)
             return 1
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
         return 0 if result.get("status") == "success" else 2
@@ -1138,17 +1916,19 @@ def main(argv=None):
         if args.cmd == "read-db":
             result = read_db(args.db, args.table, args.query)
         elif args.cmd == "read-table":
-            result = load_json(args.file) if args.file.endswith(".json") else read_csv(args.file)
+            result = _load_source(args.file)
         elif args.cmd == "describe":
             d = load_json(args.json)
-            res = {col: describe_column(vals) for col, vals in d["columns"].items()}
-            result = {"descriptive_stats": res, "meta": d.get("meta", {}), "scipy_available": _HAVE_SCIPY}
+            result = {"descriptive_stats": describe_dataset(d), "data_preparation": quality_audit(d),
+                      "meta": d.get("meta", {}), "scipy_available": _HAVE_SCIPY}
         elif args.cmd == "compare":
             d = load_json(args.json)
             if args.paired:
                 names, groups, pairing = paired_groups(d, args.outcome, args.group, args.pair_id)
                 result = two_group_compare(groups[0], groups[1], paired=True)
-                result["groups"] = {names[0]: "A", names[1]: "B"}
+                result["groups"] = {str(names[0]): "A", str(names[1]): "B"}
+                result["group_names"] = names
+                result["groups_compared"] = names
                 result["pairing"] = pairing
             else:
                 if args.pair_id:
@@ -1156,16 +1936,23 @@ def main(argv=None):
                 names, groups, excluded = independent_groups(d, args.outcome, args.group)
                 if len(groups) == 2:
                     result = two_group_compare(groups[0], groups[1])
-                    result["groups"] = {names[0]: "A", names[1]: "B"}
+                    result["groups"] = {str(names[0]): "A", str(names[1]): "B"}
                 else:
                     result = multi_group_compare(groups)
-                    result["groups"] = {names[i]: "group" + str(i) for i in range(len(groups))}
+                    result["groups"] = {str(names[i]): "group" + str(i) for i in range(len(groups))}
+                result["group_names"] = names
+                result["groups_compared"] = names
                 result["excluded_rows"] = excluded
             result["scipy_available"] = _HAVE_SCIPY
         elif args.cmd == "posthoc":
             d = load_json(args.json)
             names, groups, excluded = independent_groups(d, args.outcome, args.group)
-            result = posthoc_tests(groups, names, args.method, args.level)
+            if args.main_result:
+                primary = load_json(args.main_result)
+            else:
+                primary = two_group_compare(groups[0], groups[1]) if len(groups) == 2 else multi_group_compare(groups)
+            result = posthoc_tests(groups, names, args.method, args.level, primary=primary)
+            result["primary_result"] = primary
             result["excluded_rows"] = excluded
         elif args.cmd == "correlate":
             d = load_json(args.json)
@@ -1173,6 +1960,9 @@ def main(argv=None):
         elif args.cmd == "categorical":
             d = load_json(args.json)
             result = categorical_test(d["columns"][args.col1], d["columns"][args.col2])
+        elif args.cmd == "chart":
+            d = load_json(args.json)
+            result = create_chart(d, args.output, args.outcome, args.group, args.x, args.y)
         emit(result)
         if isinstance(result, dict) and (result.get("status") == "unavailable" or result.get("test") == "unavailable"):
             return 2

@@ -14,6 +14,23 @@ description: >-
 
 ## 运行时工具与确定性闭环（主路径，必读）
 
+### 最短主路径（不得停在 build/apply）
+
+先读输入并准备 `outline.json`（**每页非空 notes**）与 `result_draft.json`（**evidence_map 覆盖每个 1 基页码且每页有非空 source**）。然后只做一次 build 或 apply，再完成快照/diff、实际渲染、核验，**最后无论成功或 partial 都执行 finalize**；不要用计划、诊断报告或 stdout 代替最终 `result.json`。
+
+```bash
+# 二选一：无起始 deck 用 build；有起始 deck 先 inspect-pptx 再用 apply。
+python /skills/weekly-skill/scripts/deckedit.py build --outline /app/work/outline.json --out /app/output/deck.pptx --template /input/template.pptx --report /app/work/build.json
+# python /skills/weekly-skill/scripts/deckedit.py apply --deck /input/start.pptx --operations /app/work/operations.json --out /app/output/deck.pptx --report /app/work/apply.json
+python /skills/weekly-skill/scripts/deckedit.py snapshot --deck /app/output/deck.pptx --to /app/work/versions/v1 --delivery
+python /skills/weekly-skill/scripts/deckedit.py diff-pptx /app/work/versions/v1/deck.pptx /app/output/deck.pptx --json-out /app/output/diff.json --md-out /app/output/diff.md
+# 此处必须用 office-renderer 实际生成 deck.pdf 和独立 png/ 目录，并逐页目检。
+python /skills/weekly-skill/scripts/deckedit.py verify-artifacts --deck /app/output/deck.pptx --pdf /app/output/deck.pdf --png-dir /app/output/png --expected-slides 10 --require-pdf --require-png --require-notes --out /app/output/verification.json
+python /skills/weekly-skill/scripts/deckedit.py finalize --case /input/case.json --draft /app/work/result_draft.json --output /app/output/result.json
+```
+
+`--expected-slides 10` 必须替换成当前案例真实页数。快照应在修改前保留基线；上块仅展示最短命令顺序，具体迭代顺序见下文。build/apply/verify 返回 1 或 2 时先保留错误报告，再以诚实 draft 收束 partial；只有 finalize 写最终结果。
+
 运行时可使用 `office-renderer`（PPTX→PDF/PNG）、`scientific-python`、`pdf-text-tool`、`pdf-render-tool`、`latex-compiler`。工具是否存在以本次环境实测为准；**不得用推理或计划替代二进制产物**。如果运行时缺少 `python-pptx`，Agent 可按题面环境权限执行 `python -m pip install python-pptx` 后重试；脚本自身绝不自动安装。安装或网络失败才将相应 PPTX 集成标为 `partial`。本仓库本地测试环境实测未安装 `python-pptx`，因此本地集成测试按条件 skip，这不是运行时的绝对安装禁令。
 
 - **生成/编辑 PPTX**：优先使用起始 deck + 本助手的 `apply`；没有起始 deck 时，用下述 `build` 从 `pages` 大纲生成真实可编辑稿。`python-pptx` 不可用时，`inspect-pptx`/`build`/`apply`/`diff-pptx` 会明确失败，不能声称已生成或修改 PPTX。
@@ -59,7 +76,7 @@ python /skills/weekly-skill/scripts/deckedit.py build \
 }
 ```
 
-正文用 `points` 字符串数组或 `body` 字符串/字符串数组，二选一；`notes`、`images` 可省略。布局可用真实 `layout` 名称，或明确的零基整数 `layout_index`，二选一。未指定时扫描真实布局的标题/正文占位符择优，选择依据写入 report，**不假定 `layout[1]`**。有模板时删除模板示例页但保留 layouts/masters；缺标题/正文槽位时在该页补文本框。只有真实存在的图片才插入并 contain 等比缩放；缺图记入 `deviations` 且 `ok=false`。只要本页请求图片，无论正文是 placeholder 还是 fallback，都会把其实际 `left/top/width/height` 调整到左侧内容区并将旋转置 0，图片放入右侧网格；调整记录于 `geometry_fixes` 和正文 `geometry_fix`。保存后重开逐页核对页数、标题、正文、图片数、notes 及正文—图片轴对齐包围盒；重叠、旋转或几何缺失记入 `deviations`（如 `body_image_overlap`），成功的预防性 fix 本身不令 `ok=false`，任何未修复遗漏都不得报 `ok`。
+正文用 `points` 字符串数组或 `body` 字符串/字符串数组，二选一；build 语法允许省略 `notes`、`images`，但最终 success 每页必须有非空 notes。布局可用真实 `layout` 名称，或明确的零基整数 `layout_index`，二选一。未指定时扫描真实布局的标题/正文占位符择优，选择依据写入 report，**不假定 `layout[1]`**。有模板时删除模板示例页但保留 layouts/masters；缺标题/正文槽位时在该页补文本框。只有真实存在的图片才插入并 contain 等比缩放；缺图记入 `deviations` 且 `ok=false`。只要本页请求图片，无论正文是 placeholder 还是 fallback，都会把其实际 `left/top/width/height` 调整到左侧内容区并将旋转置 0，图片放入右侧网格；调整记录于 `geometry_fixes` 和正文 `geometry_fix`。保存后重开逐页核对页数、标题、正文、图片数、notes 及正文—图片轴对齐包围盒；重叠、旋转或几何缺失记入 `deviations`（如 `body_image_overlap`），成功的预防性 fix 本身不令 `ok=false`，任何未修复遗漏都不得报 `ok`。
 
 ```bash
 # 生成后立刻保留真实基线；后续 apply 等修改均与它做语义 diff。
@@ -127,7 +144,7 @@ python /skills/weekly-skill/scripts/deckedit.py verify-artifacts \
   --require-pdf --require-png --out /app/output/verification.json
 ```
 
-该命令重开 PPTX、执行 ZIP CRC、解析页数/文本/notes，并核对 PDF 页数及 PNG 数量/基本格式。无 `python-pptx` 时使用标准库 ZIP/XML 后端。PDF 页数按 `pypdf → PyMuPDF(fitz) → pdfinfo` 顺序使用当前已有后端，并记录每次尝试；全部不可用时才回退到未压缩 `/Type /Page` 正则扫描，报告 `page_count_method/page_count_limitation`。该回退不能解析压缩对象流，找不到页对象会 `ok=false`，不得把 0 当作真实页数；脚本不跨 Skill 调用实现，也不自动安装 PDF 依赖。`render_ok`/`matches_pptx` 只由上述实测得出；`visual_qc` 不会被结构检查或计划自报置真，仍须逐页视觉检查。依赖、导出、渲染或视觉检查失败/未做时，最终状态必须 `partial`，写明原因。
+该命令重开 PPTX、执行 ZIP CRC、解析页数/文本/notes，拒绝零页 deck 和悬空的 notesSlide relationship；标准库 notes 提取会排除 sldNum/sldImg/页眉页脚占位符，页码不能冒充讲稿。随后核对 PDF 页数及逐页 PNG。PNG 不只读 24 字节头：标准库会完整遍历 chunk 边界、核对 CRC，要求有效 IHDR、IDAT 和末尾 IEND，截断/坏 CRC/IEND 后多余数据均失败。无 `python-pptx` 时使用标准库 ZIP/XML 后端。PDF 页数按 `pypdf → PyMuPDF(fitz) → pdfinfo` 顺序使用当前已有后端，并记录每次尝试；全部不可用时才回退到未压缩 `/Type /Page` 正则扫描，报告 `page_count_method/page_count_limitation`。该回退不能解析压缩对象流，找不到页对象会 `ok=false`，不得把 0 当作真实页数；脚本不跨 Skill 调用实现，也不自动安装 PDF 依赖。`render_ok`/`matches_pptx` 只由上述实测得出；`visual_qc` 不会被结构检查或计划自报置真，仍须逐页视觉检查。依赖、导出、渲染或视觉检查失败/未做时，最终状态必须 `partial`，写明原因。
 
 ## 何时使用
 
@@ -221,7 +238,7 @@ python /skills/weekly-skill/scripts/deckedit.py finalize \
   --output /app/output/result.json
 ```
 
-`finalize` 严格要求 `case_id` 相等，并识别 `required_fields`/`fields`/`required`、`artifacts`/`required_artifacts`/`required_files`/`required_outputs`/`deliverables`/`outputs`/`files`、`require_pdf`/`require_png`/`require_notes`、`slide_count`/`max_pages` 等契约字段。真实 PPTX 始终必需；契约声明的其他字段和产物也逐项检查。它独立运行产物核验、覆盖草稿中的 `verification`，缺产物/字段、契约不可识别、核验失败或草稿用 `render_ok`/`visual_qc`/`matches_pptx` 自报成功但无实测时均为 `partial + status_reason`。只有草稿显式声明 `success` 且全部检查通过才可成功；写后重读并比较完整 JSON。
+`finalize` 严格要求 `case_id` 相等，并识别 `required_fields`/`fields`/`required`、`artifacts`/`required_artifacts`/`required_files`/`required_outputs`/`deliverables`/`outputs`/`files`、`require_pdf`/`require_png`/`require_notes`、`slide_count`/`max_pages` 等契约字段。真实 PPTX、每页非空 notes、逐页 evidence_map 始终是核心要求，不能靠契约漏写来绕过；evidence_map 可为对象数组、页码到来源的对象或对应 JSON 文件，finalize 会检查真实 PPTX 的每个 1 基页码都有一条非空 `source`/`sources`，并拒绝越界页码。契约声明的其他字段和产物也逐项检查。它独立运行产物核验、覆盖草稿中的 `verification`，缺产物/字段、契约不可识别、核验失败或草稿用 `render_ok`/`visual_qc`/`matches_pptx` 自报成功但无实测时均为 `partial + status_reason`。只有草稿显式声明 `success` 且全部检查通过才可成功；写后重读并比较完整 JSON。输入 JSON 解析等异常发生在原子写入前，不会用失败诊断覆盖已有成功结果；一次正常完成但核验失败的 finalize 则会如实写入 partial，不能保留虚假 success。
 
 - **可编辑 PPTX、契约要求的导出件、diff、版本记录真实存在**，不是计划中的路径。
 - **部分完成也用上述命令落盘**，诚实标注，再增量改进；普通诊断命令不能代替 finalize。
@@ -254,7 +271,8 @@ python /skills/weekly-skill/scripts/deckedit.py finalize \
 ## 自查清单（写 result.json 前逐项核对）
 
 - [ ] 读了 `case.json`、`task.md`、论文、模板，听众/时长/页数上限清楚。
-- [ ] 每页有叙事角色，页序可讲，标题是主张。
+- [ ] 每页有叙事角色，页序可讲，标题是主张；每页 notes 非空。
+- [ ] evidence_map 覆盖真实 PPTX 每一页，页码无越界且 source/sources 非空。
 - [ ] 图表重绘/引用判定正确，编号/单位/图注一致，无占位图/凭空曲线。
 - [ ] 数字/单位/方法名/结论与论文一致，编辑未改写事实。
 - [ ] 逐页 diff 与版本记录齐全，可回退，交付版明确。

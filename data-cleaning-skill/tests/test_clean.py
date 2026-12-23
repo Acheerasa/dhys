@@ -2,6 +2,7 @@
 import csv
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,10 +28,22 @@ class ParsingTests(unittest.TestCase):
                                              field_rule={"missing_sentinels": [9999]})
         self.assertEqual(flags, {})
 
+    def test_nonblank_missing_tokens_require_field_rule(self):
+        for token in ("NA", "ND", "N/A", "null", "None", "-", "."):
+            with self.subTest(token=token):
+                self.assertEqual(clean.classify_missing(token)["status"], "valid")
+                self.assertFalse(clean.parse_number(token)[0])
+                self.assertEqual(clean.parse_number(token)[3], "parse_error")
+                explicit = clean.classify_missing(token, {"missing_sentinels": [token]})
+                self.assertEqual(explicit["status"], "missing")
+        self.assertEqual(clean.classify_missing("  ")["status"], "missing")
+
     def test_censored_is_not_ordinary_missing(self):
         parsed = clean.parse_number("<0.01")
         self.assertFalse(parsed[0])
         self.assertEqual(parsed[3], "censored")
+        self.assertEqual(clean.parse_number("<0.01 mg/L")[3], "censored")
+        self.assertEqual(clean.parse_number("<not-a-number")[3], "parse_error")
         status = clean.classify_missing("低于检出限")
         self.assertTrue(status["censored"])
         self.assertFalse(status["missing"])
@@ -44,6 +57,14 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(pct[:4], (True, 12.0, "%", "numeric"))
         unit = clean.parse_number("2.3 mg/L")
         self.assertEqual(unit[:4], (True, 2.3, "mg/L", "numeric"))
+        grouped = clean.parse_number("1,234.5 mg")
+        self.assertEqual(grouped[:4], (True, 1234.5, "mg", "numeric"))
+        molar = clean.parse_number("1 M")
+        self.assertEqual(molar[:4], (True, 1.0, "M", "numeric"))
+        table = {"headers": ["x"], "rows": [["1 M"], ["1 mM"]], "meta": {}}
+        converted, _, _ = clean.apply_field_rules(table, {"x": {"target_unit": "mM"}})
+        self.assertEqual(converted["rows"][0][0], "1000")
+        self.assertEqual(converted["rows"][1][0], "1")
         bad = clean.parse_number("12,34 mg")
         self.assertEqual(bad[3], "parse_error")
         self.assertEqual(bad[4], "invalid_thousands_separator")
@@ -73,6 +94,23 @@ class DedupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             clean.dedup_rows(self.table, ["id", "absent"], "first")
 
+    def test_near_duplicate_normalization_is_explicit(self):
+        table = {"headers": ["id", "value"], "rows": [[" A ", "1"], ["a", "2"]]}
+        kept, groups, _ = clean.dedup_rows(table, ["id"], "first")
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(groups, [])
+        kept, groups, _ = clean.dedup_rows(table, ["id"], "first", normalize=True)
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(groups[0]["normalized"])
+
+    def test_declared_missing_key_sentinel_is_not_merged(self):
+        table = {"headers": ["id", "value"], "rows": [["-999", "1"], ["-999", "2"]]}
+        rules = {"id": {"missing_sentinels": [-999]}}
+        kept, groups, log = clean.dedup_rows(table, ["id"], "first", field_rules=rules)
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(groups, [])
+        self.assertEqual(sum(x["action"] == "retain_missing_key" for x in log), 2)
+
 
 class RunAndReportTests(unittest.TestCase):
     def test_end_to_end_and_reconciliation(self):
@@ -94,9 +132,24 @@ class RunAndReportTests(unittest.TestCase):
             conc = next(f for f in report["fields"] if f["field"] == "conc")
             self.assertEqual(conc["missing"], 1)
             self.assertEqual(conc["censored"], 1)
-            self.assertEqual(conc["conversions"], 4)
+            # The removed duplicate's conversion stays in the raw processing log,
+            # but the field total counts only conversions represented in cleaned rows.
+            self.assertEqual(len(report["conversion_log"]), 4)
+            self.assertEqual(conc["conversions"], 3)
             self.assertEqual(conc["duplicate_groups"], 0)
+            self.assertEqual(conc["outlier_scope"], "not_requested")
             self.assertEqual(report["row_totals"]["merged"], 1)
+            self.assertEqual(len(report["cell_audit"]), 10)
+            removed = next(c for c in report["cell_audit"]
+                           if c["source_row"] == 2 and c["field"] == "conc")
+            self.assertEqual(removed["raw_value"], "1 g")
+            self.assertEqual(removed["value"], "1000")
+            self.assertEqual(removed["source_unit"], "g")
+            self.assertIsNone(removed["error"])
+            missing = next(c for c in report["cell_audit"]
+                           if c["source_row"] == 6 and c["field"] == "conc")
+            self.assertEqual(missing["status"], "missing")
+            self.assertEqual(missing["raw_value"], "9999")
             with cleaned_path.open(encoding="utf-8", newline="") as fh:
                 rows = list(csv.reader(fh))
             self.assertEqual(len(rows), 6)
@@ -113,6 +166,53 @@ class RunAndReportTests(unittest.TestCase):
                                     capture_output=True, text=True, encoding="utf-8")
             self.assertNotEqual(failed.returncode, 0)
             self.assertFalse((root / "bad.csv").exists())
+            original_bytes = source.read_bytes()
+            overwrite = subprocess.run([sys.executable, str(SCRIPT), "run", str(source),
+                                        "--rules", str(rules), "--cleaned", str(source),
+                                        "--report", str(root / "unused.json")],
+                                       capture_output=True, text=True, encoding="utf-8")
+            self.assertNotEqual(overwrite.returncode, 0)
+            self.assertEqual(source.read_bytes(), original_bytes)
+
+    def test_explicit_qc_and_text_fields_reconcile(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "raw.csv"
+            source.write_text("id,conc,note\nA,1 g,NA\nB,4 g,ND\n", encoding="utf-8")
+            rules = root / "rules.json"
+            rules.write_text(json.dumps({
+                "field_rules": {
+                    "conc": {"data_type": "numeric", "target_unit": "mg",
+                             "value_range": [0, 2500]},
+                    "note": {"data_type": "text"},
+                }
+            }), encoding="utf-8")
+            report_path = root / "quality.json"
+            summary = clean.run_cleaning(str(source), str(rules), str(root / "clean.csv"), str(report_path))
+            self.assertFalse(summary["merges_applied"])
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            conc = next(f for f in report["fields"] if f["field"] == "conc")
+            self.assertEqual(conc["outliers"], 1)
+            self.assertEqual(conc["outlier_scope"], "explicit_value_range")
+            self.assertEqual(conc["outlier_rows"], [3])
+            self.assertEqual(conc["conversions"], 2)
+            note = next(f for f in report["fields"] if f["field"] == "note")
+            self.assertEqual(note["missing"], 0)
+            self.assertEqual(note["parse_errors"], 0)
+            cells = [c for c in report["cell_audit"] if c["field"] == "note"]
+            self.assertEqual([(c["raw_value"], c["status"], c["error"]) for c in cells],
+                             [("NA", "text", None), ("ND", "text", None)])
+            outlier = next(c for c in report["cell_audit"]
+                           if c["field"] == "conc" and c["source_row"] == 3)
+            self.assertEqual(outlier["outlier"], "physical")
+            self.assertEqual(outlier["value"], "4000")
+
+    def test_source_row_only_audit_entries_do_not_crash_report(self):
+        table = {"headers": ["x"], "rows": [["1"]]}
+        audit = {"change_log": [{"field": "x", "source_row": 2, "action": "flag"}],
+                 "conversion_log": [], "duplicate_groups": []}
+        report = clean.field_report(table, audit)
+        self.assertEqual(report[0]["affected_rows"], [2])
 
 
 class FinalizeAndCliTests(unittest.TestCase):
@@ -181,6 +281,44 @@ class FinalizeAndCliTests(unittest.TestCase):
             result = clean.finalize_result(str(case), str(draft), str(root / "result.json"))
             self.assertEqual(result["status"], "success")
             self.assertEqual(result["uncertainty"], [])
+
+    def test_explicit_workorder_execute_runs_and_finalizes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "example"
+            shutil.copytree(ROOT / "examples", root)
+            workorder = root / "workorder.json"
+            proc = subprocess.run([sys.executable, str(SCRIPT), "execute", "--workorder", str(workorder)],
+                                  cwd=Path(td), capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            console = json.loads(proc.stdout)
+            self.assertEqual(console["status"], "success")
+            self.assertNotIn("cell_audit", console)
+            result_path = root / "out" / "result.json"
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertEqual(result["case_id"], "example-only-explicit-workorder")
+            self.assertEqual(result["status"], "success")
+            self.assertEqual(result["quality_report"]["row_totals"],
+                             {"raw": 6, "cleaned": 5, "dropped": 0, "merged": 1})
+            self.assertEqual(len(result["cell_audit"]), 15)
+            self.assertTrue((root / "out" / "result_draft.json").is_file())
+            self.assertTrue((root / "out" / "cleaned_data.csv").is_file())
+            conc = next(f for f in result["quality_report"]["fields"] if f["field"] == "conc")
+            self.assertEqual(conc["conversions"], 2)
+            self.assertEqual(conc["outliers"], 1)
+            notes = [c for c in result["cell_audit"] if c["field"] == "note"]
+            self.assertEqual([c["raw_value"] for c in notes], ["NA", "ND", "null", "-", "."])
+            self.assertTrue(all(c["status"] == "text" and c["error"] is None for c in notes))
+
+            rules = json.loads((root / "rules.json").read_text(encoding="utf-8"))
+            rules["field_rules"]["conc"]["target_unit"] = "kg"
+            (root / "rules.json").write_text(json.dumps(rules), encoding="utf-8")
+            unavailable = subprocess.run([sys.executable, str(SCRIPT), "execute", "--workorder", str(workorder)],
+                                         cwd=Path(td), capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(unavailable.returncode, 2, unavailable.stderr)
+            partial = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertEqual(partial["status"], "partial")
+            self.assertIn("conversion unavailable", partial["status_reason"])
+            self.assertTrue(any(u.get("item") == "unit_conversion" for u in partial["uncertainty"]))
 
     def test_diagnostic_does_not_overwrite_result_and_failures_are_nonzero(self):
         with tempfile.TemporaryDirectory() as td:

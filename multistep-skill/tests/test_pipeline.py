@@ -106,6 +106,36 @@ class PipelineCliTests(unittest.TestCase):
                                  "--output", self.result)
         self.assertEqual(json.loads(finalized.stdout)["status"], "success")
 
+    def test_finalize_rejects_fake_p_and_arbitrary_report_or_stats_tampering(self):
+        self.data.write_text("outcome,group\n1,A\n2,A\n3,B\n5,B\n8,C\n13,C\n", encoding="utf-8")
+        self.run_pipeline("--outcome", "outcome", "--group", "group")
+        draft = json.loads(self.draft.read_text(encoding="utf-8"))
+        self.assertEqual(draft["statistics"]["inference"]["status"], "unavailable")
+        draft["statistics"]["inference"]["p"] = 0.5
+        self.draft.write_text(json.dumps(draft), encoding="utf-8")
+        rejected = self.run_cli("finalize", "--case", self.case, "--draft", self.draft,
+                                "--output", self.result, expected=1)
+        reason = json.loads(rejected.stdout)["status_reason"]
+        self.assertIn("unavailable inference must not contain a p-value", reason)
+        self.assertIn("result.statistics differs", reason)
+
+        self.run_pipeline("--outcome", "outcome", "--group", "group")
+        report = self.output / "report.md"
+        original = report.read_text(encoding="utf-8")
+        report.write_text(original.replace("retained and 0 excluded", "retained and 999 excluded"), encoding="utf-8")
+        rejected = self.run_cli("finalize", "--case", self.case, "--draft", self.draft,
+                                "--output", self.result, expected=1)
+        self.assertIn("report outputs sha256 mismatch", json.loads(rejected.stdout)["status_reason"])
+
+        self.run_pipeline("--outcome", "outcome", "--group", "group")
+        stats_path = self.work / "stats.json"
+        stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        stats["inference"]["n_complete"] = 999
+        stats_path.write_text(json.dumps(stats), encoding="utf-8")
+        rejected = self.run_cli("finalize", "--case", self.case, "--draft", self.draft,
+                                "--output", self.result, expected=1)
+        self.assertIn("visualize inputs sha256 mismatch", json.loads(rejected.stdout)["status_reason"])
+
     def test_json_runner_path(self):
         json_data = self.root / "small.json"
         json_data.write_text(json.dumps({"records": [{"x": 1, "y": 2}, {"x": 2, "y": 4}, {"x": 3, "y": None}]}), encoding="utf-8")
@@ -307,6 +337,12 @@ class StatsCoreTests(unittest.TestCase):
         self.assertEqual([item["test"] for item in holm["results"]], ["Mann-Whitney U"] * 3)
         self.assertEqual([item["adjusted_p"] for item in holm["results"]], [0.03, 0.04, 0.04])
         self.assertEqual([item["adjusted_p"] for item in bonferroni["results"]], [0.03, 0.06, 0.09])
+        self.assertEqual([item["effect_size"]["type"] for item in holm["results"]],
+                         ["rank-biserial correlation"] * 3)
+        for item, expected in zip(holm["results"], [-1.0 / 3.0, -1.0 / 9.0, 1.0 / 9.0]):
+            self.assertAlmostEqual(item["effect_size"]["value"], expected, places=12)
+        self.assertTrue(all(item["effect_size"]["ci"] is None for item in holm["results"]))
+        self.assertTrue(all("U1" in item["effect_size"]["method"] for item in holm["results"]))
         self.assertEqual(tukey["status"], "unavailable")
         self.assertIn("not applicable after Kruskal-Wallis", tukey["reason"])
         fake_scipy.tukey_hsd.assert_not_called()
@@ -414,6 +450,70 @@ class SqliteRunnerTests(unittest.TestCase):
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["analysis_request"]["outcome"], "outcome")
         self.assertTrue(result["finalization"]["reread_verified"])
+
+    def test_execute_sqlite_finalizes_with_aligned_report_figure_and_stats(self):
+        self.run_db(None, None, "execute", "--outcome", "outcome", "--group", "group", "--posthoc", "none")
+        result_path = self.output / "result.json"
+        self.assertTrue(result_path.is_file(), "execute must run and finalize in one invocation")
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        self.assertEqual(result["status"], "success")
+        stats = json.loads((self.work / "stats.json").read_text(encoding="utf-8"))
+        spec = json.loads((self.work / "figure_spec.json").read_text(encoding="utf-8"))
+        inference = stats["inference"]
+        self.assertEqual(result["statistics"], stats)
+        self.assertEqual(spec["n_plotted"], inference["n_complete"])
+        self.assertEqual(spec["complete_case_n"], inference["n_complete"])
+        self.assertEqual(spec["groups"], [{"name": item["name"], "n": item["n"]}
+                                          for item in inference["group_descriptives"]])
+        report = (self.output / "report.md").read_text(encoding="utf-8")
+        self.assertIn(f"Joint complete-case policy: {inference['n_complete']} retained and {inference['n_excluded']} excluded", report)
+        self.assertIn(spec["caption"], report)
+
+    def test_execute_failure_overwrites_stale_success_with_partial(self):
+        self.run_db(None, None, "execute", "--outcome", "outcome", "--group", "group", "--posthoc", "none")
+        result_path = self.output / "result.json"
+        self.assertEqual(json.loads(result_path.read_text(encoding="utf-8"))["status"], "success")
+        connection = sqlite3.connect(self.data)
+        connection.execute("DROP TABLE measurements")
+        connection.execute("CREATE TABLE measurements (id INTEGER PRIMARY KEY, \"group\" TEXT)")
+        connection.executemany("INSERT INTO measurements(id, \"group\") VALUES (?, ?)", [(1, "A"), (2, "B")])
+        connection.commit(); connection.close()
+        failed = self.run_db(None, None, "execute", "--outcome", "outcome", "--group", "group",
+                             "--posthoc", "none", expected=1)
+        self.assertIn("outcome/group column not found", failed.stdout)
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("pipeline execute failed", result["status_reason"])
+
+    def test_resume_rebinds_changed_outcome_to_stats_figure_and_report(self):
+        self.run_db(None, None, "run", "--outcome", "outcome", "--group", "group", "--posthoc", "none")
+        changed = self.run_db(None, None, "resume", "--outcome", "id", "--group", "group", "--posthoc", "none")
+        self.assertEqual(changed.stdout.count("resume: skip"), 2, changed.stdout)
+        self.assertIn("resume: skip import", changed.stdout)
+        self.assertIn("resume: skip clean", changed.stdout)
+        for stage in ("stats", "visualize", "report"):
+            self.assertIn(f"resume: rerun {stage}", changed.stdout)
+            checkpoint = json.loads((self.work / "checkpoints" / f"{stage}.json").read_text(encoding="utf-8"))
+            options = next(item["options"] for item in checkpoint["inputs"] if "options" in item and "outcome" in item["options"])
+            self.assertEqual(options["outcome"], "id")
+        self.run_cli("finalize", "--case", self.case, "--draft", self.work / "result_draft.json",
+                     "--output", self.output / "result.json")
+
+    def test_resume_output_directory_change_does_not_reuse_old_artifacts(self):
+        self.run_db(None, None, "run", "--outcome", "outcome", "--group", "group", "--posthoc", "none")
+        alternate = self.root / "alternate_output"
+        resumed = self.run_db(None, alternate, "resume", "--outcome", "outcome", "--group", "group", "--posthoc", "none")
+        self.assertEqual(resumed.stdout.count("resume: skip"), 3, resumed.stdout)
+        self.assertIn("resume: rerun visualize", resumed.stdout)
+        self.assertIn("resume: rerun report", resumed.stdout)
+        self.assertTrue((alternate / "analysis_figure.png").is_file())
+        self.assertTrue((alternate / "report.md").is_file())
+        result_path = alternate / "result.json"
+        self.run_cli("finalize", "--case", self.case, "--draft", self.work / "result_draft.json", "--output", result_path)
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        self.assertEqual(Path(result["report"]["path"]), (alternate / "report.md").resolve())
+        self.assertEqual({Path(item["path"]) for item in result["figures"]},
+                         {(alternate / "analysis_figure.png").resolve(), (alternate / "analysis_figure.pdf").resolve()})
 
     def test_missing_column_and_unpaired_arguments_fail(self):
         missing = self.run_db(self.root / "missing_work", self.root / "missing_output", "run",

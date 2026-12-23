@@ -11,7 +11,11 @@
   init     --id STYLE_ID -o style.json          -> 生成默认样式配置（Okabe-Ito）
   validate style.json                            -> 校验配置结构（hex/字体/映射/规则）
   check    style.json --figures figures.json    -> 逐图一致性核对
+  audit    --case case.json --result result.json --output-dir /app/output
+  execute  --case case.json --manifest delivery.json --output-dir /app/output
   grayscale --colors "#0072B2" "#E69F00" ...     -> 灰度可辨检查
+
+execute 总是落盘 result.json 与 contract_audit.json；审计失败返回非零且 status=partial。
 """
 
 from __future__ import annotations
@@ -20,6 +24,8 @@ import argparse
 import json
 import re
 import sys
+
+from contract import audit_delivery, execute
 
 
 def _utf8_stdio():
@@ -113,9 +119,12 @@ def check_figure(config, fig):
 
     colors = fig.get("colors", [])
     if colors and series:
-        bad = [c for c in colors if is_valid_hex(c) and c not in series and c not in (config.get("palette", {}).get("background"), config.get("palette", {}).get("text"))]
+        allowed = {str(c).upper() for c in series + [config.get("palette", {}).get("background"),
+                                                        config.get("palette", {}).get("text")] if c}
+        # 旧实现把非 hex 颜色过滤掉，导致 "red"、空字符串等错误反而通过。
+        bad = [c for c in colors if not is_valid_hex(c) or str(c).upper() not in allowed]
         if bad:
-            problems.append(f"fig {fig.get('id')} 用了样式配置外的颜色: {bad}")
+            problems.append(f"fig {fig.get('id')} 用了非 hex 或样式配置外的颜色: {bad}")
         checks["palette_match"] = not bad
     else:
         checks["palette_match"] = None
@@ -138,11 +147,30 @@ def check_figure(config, fig):
         checks["asset_match"] = None
 
     checks["node_count"] = fig.get("nodes")
+    expected_nodes = fig.get("source_nodes", fig.get("expected_nodes"))
+    if expected_nodes is not None:
+        checks["node_count_match"] = fig.get("nodes") == expected_nodes
+        if not checks["node_count_match"]:
+            problems.append(f"fig {fig.get('id')} 节点数 {fig.get('nodes')} 与基线 {expected_nodes} 不一致")
+    else:
+        checks["node_count_match"] = None
     checks["orientation"] = fig.get("orientation")
+    expected_orientation = fig.get("source_orientation", fig.get("expected_orientation"))
+    if expected_orientation is not None:
+        checks["orientation_match"] = fig.get("orientation") == expected_orientation
+        if not checks["orientation_match"]:
+            problems.append(f"fig {fig.get('id')} 朝向 {fig.get('orientation')} 与基线 {expected_orientation} 不一致")
+    else:
+        checks["orientation_match"] = None
     return {"id": fig.get("id"), "checks": checks, "problems": problems}
 
 
 def check_consistency(config, figures):
+    if isinstance(figures, dict):
+        figures = figures.get("figures", [])
+    if not isinstance(figures, list) or not all(isinstance(f, dict) for f in figures):
+        return {"consistent": False, "error": "figures 必须是数组或含 figures 数组的对象",
+                "figures": [], "grayscale": check_grayscale(config.get("palette", {}).get("series", []))}
     per_fig = [check_figure(config, f) for f in figures]
     any_problem = any(p["problems"] for p in per_fig)
     return {"consistent": not any_problem, "figures": per_fig,
@@ -162,6 +190,18 @@ def main(argv=None):
 
     p = sub.add_parser("check")
     p.add_argument("json"); p.add_argument("--figures", required=True)
+
+    p = sub.add_parser("audit", help="只审计现有 result，不改文件；失败返回 1")
+    p.add_argument("--case", required=True)
+    p.add_argument("--result", required=True)
+    p.add_argument("--output-dir", required=True)
+
+    p = sub.add_parser("execute", help="从 delivery manifest 收束 result 并总是写审计报告")
+    p.add_argument("--case", required=True)
+    p.add_argument("--manifest", required=True)
+    p.add_argument("--output-dir", required=True)
+    p.add_argument("--result")
+    p.add_argument("--audit-out")
 
     p = sub.add_parser("grayscale")
     p.add_argument("--colors", nargs="+", default=OKABE_ITO[:5])
@@ -184,9 +224,21 @@ def main(argv=None):
                 json.dump(obj, fh, ensure_ascii=False, indent=2)
             emit({"out": args.out})
     elif args.cmd == "validate":
-        emit({"valid": not validate_style(load(args.json)), "issues": validate_style(load(args.json))})
+        issues = validate_style(load(args.json))
+        emit({"valid": not issues, "issues": issues})
+        return 0 if not issues else 1
     elif args.cmd == "check":
-        emit(check_consistency(load(args.json), load(args.figures)))
+        report = check_consistency(load(args.json), load(args.figures))
+        emit(report)
+        return 0 if report["consistent"] else 1
+    elif args.cmd == "audit":
+        report = audit_delivery(load(args.case), load(args.result), args.output_dir)
+        emit(report)
+        return 0 if report["ok"] else 1
+    elif args.cmd == "execute":
+        report = execute(args.case, args.manifest, args.output_dir, args.result, args.audit_out)
+        emit(report)
+        return 0 if report["ok"] else 1
     elif args.cmd == "grayscale":
         emit(check_grayscale(args.colors))
     return 0

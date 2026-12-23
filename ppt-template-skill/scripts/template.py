@@ -21,6 +21,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 
 STATUSES = {"success", "partial", "unable_to_judge", "refused"}
@@ -37,6 +38,7 @@ CONTRACT_META_KEYS = {
 SHAPE_BOUNDS_TOLERANCE_EMU = 12700
 PICTURE_ASPECT_REL_TOLERANCE = 0.01
 TABLE_GEOMETRY_TOLERANCE_EMU = 2
+CONTENT_OVERLAP_TOLERANCE_EMU = SHAPE_BOUNDS_TOLERANCE_EMU
 
 
 def _utf8_stdio():
@@ -616,6 +618,25 @@ def _box(shape):
     return [int(shape.left), int(shape.top), int(shape.width), int(shape.height)]
 
 
+def _table_picture_overlap_issues(shapes):
+    """只检查表格与图片的实质交叠；仅用于本脚本生成页，避免误伤原 deck 的 intentional overlay。"""
+    tables = [shape for shape in shapes if getattr(shape, "has_table", False)]
+    pictures = [shape for shape in shapes if _is_picture(shape)]
+    issues = []
+    for table in tables:
+        table_left, table_top, table_width, table_height = _box(table)
+        for picture in pictures:
+            picture_left, picture_top, picture_width, picture_height = _box(picture)
+            overlap_width = min(table_left + table_width, picture_left + picture_width) - max(table_left, picture_left)
+            overlap_height = min(table_top + table_height, picture_top + picture_height) - max(table_top, picture_top)
+            if overlap_width > CONTENT_OVERLAP_TOLERANCE_EMU and overlap_height > CONTENT_OVERLAP_TOLERANCE_EMU:
+                issues.append(
+                    f"表格 {getattr(table, 'name', '?')} 与图片 {getattr(picture, 'name', '?')} "
+                    f"重叠 {overlap_width}x{overlap_height} EMU（容差 {CONTENT_OVERLAP_TOLERANCE_EMU}）"
+                )
+    return issues
+
+
 def _safe_content_box(prs, title_shape=None):
     left, top = int(prs.slide_width * 0.05), int(prs.slide_height * 0.05)
     width, height = int(prs.slide_width * 0.9), int(prs.slide_height * 0.9)
@@ -832,6 +853,7 @@ def _expected_page(page):
 def adapt_deck(source, template, mapping_path, out, outline_path=None, report_path=None):
     """以目标模板为包基底，选择真实 layout，写入内容并重开验证。"""
     Presentation, Cm = _require_pptx()
+    from pptx.enum.text import MSO_AUTO_SIZE
     mapping = _load_json(mapping_path)
     _layout_map(mapping)  # 在修改任何文件前验证映射可识别
     outline, base_dir = _outline_pages(mapping, outline_path, mapping_path)
@@ -866,6 +888,8 @@ def adapt_deck(source, template, mapping_path, out, outline_path=None, report_pa
                     title_shape = slide.shapes.add_textbox(*box)
                     deviations.append({"page": number, "what": "added_title_textbox", "why": f"layout {layout.name} 无标题槽位"})
                 title_shape.text_frame.text = page["title"]
+                title_shape.text_frame.word_wrap = True
+                title_shape.text_frame.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
             body_shape = _pick_body(slide)
             content_box = _box(body_shape) if body_shape is not None else _safe_content_box(prs, title_shape)
             if page.get("body"):
@@ -873,6 +897,10 @@ def adapt_deck(source, template, mapping_path, out, outline_path=None, report_pa
                     body_shape = slide.shapes.add_textbox(*content_box)
                     deviations.append({"page": number, "what": "added_body_textbox", "why": f"layout {layout.name} 无正文槽位"})
                 body_shape.text_frame.text = page["body"]
+                # 明确启用换行和 OOXML normAutofit，避免长正文沿用源框的 noAutofit 后静默溢出。
+                # 可读字号仍须渲染后视觉复核；这里不根据字符数猜测并强制 partial。
+                body_shape.text_frame.word_wrap = True
+                body_shape.text_frame.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
             images = [_resolve_image(image, base_dir) for image in page.get("images", [])]
             tables = page.get("tables", [])
             if not isinstance(tables, list):
@@ -880,8 +908,10 @@ def adapt_deck(source, template, mapping_path, out, outline_path=None, report_pa
             picture_slots = _placeholders(slide, {"PICTURE"})
             auto_images = [image for image in images if _explicit_image_box(image, prs, Cm) is None]
             extras = max(0, len(auto_images) - len(picture_slots))
-            # 无表格时保持原图片布局；有表格时与其共享正文之外的补充区域。
-            supplemental_count = len(tables) + extras
+            # 有表格时，所有自动图片必须与表格一起网格分配；否则表格占满正文区域，
+            # 图片又写入可能位于该区域的 PICTURE 槽位，会产生真实重叠。
+            grid_picture_count = len(auto_images) if tables else extras
+            supplemental_count = len(tables) + grid_picture_count
             if supplemental_count:
                 extra_box = list(content_box)
                 if page.get("body"):
@@ -906,16 +936,17 @@ def adapt_deck(source, template, mapping_path, out, outline_path=None, report_pa
                     "page": number, "what": f"rebuilt_{len(table_results)}_table_shapes",
                     "why": "源表格按逐单元格文本、行列数和归一化位置约束真实重建",
                 })
-            if extras:
+            if grid_picture_count:
+                reason = "与表格共享正文外的网格，避免图片槽位与表格重叠" if tables else f"layout {layout.name} 图片槽位不足"
                 deviations.append({
-                    "page": number, "what": f"added_{extras}_picture_shapes",
-                    "why": f"layout {layout.name} 图片槽位不足；已在该页版心内补 shape",
+                    "page": number, "what": f"added_{grid_picture_count}_picture_shapes",
+                    "why": reason + "；已在该页版心内补 shape",
                 })
             auto_index, extra_index = 0, 0
             image_results = []
             for image_index, image in enumerate(images, 1):
                 box = _explicit_image_box(image, prs, Cm)
-                if box is None and auto_index < len(picture_slots):
+                if box is None and not tables and auto_index < len(picture_slots):
                     box = _box(picture_slots[auto_index])
                 elif box is None:
                     box = picture_extra_boxes[extra_index]
@@ -924,6 +955,8 @@ def adapt_deck(source, template, mapping_path, out, outline_path=None, report_pa
                     auto_index += 1
                 _, fit = _add_picture(slide, image, box, prs, Cm)
                 image_results.append({"image": image_index, "name": image.get("name", ""), "fit": fit})
+            overlap_issues = _table_picture_overlap_issues(slide.shapes)
+            errors.extend(f"第 {number} 页{message}" for message in overlap_issues)
             if page.get("notes"):
                 try:
                     frame = slide.notes_slide.notes_text_frame
@@ -1066,6 +1099,9 @@ def _slide_actual(slide, number, expected=None):
             picture = _picture_actual(shape, fit_record)
             pictures.append(picture)
             issues.extend(f"图片 {picture['name'] or picture_index + 1}: {message}" for message in picture["issues"])
+    # 仅对本脚本适配报告所描述的生成页启用交叠硬检查；独立盘点原 deck 时不猜测设计意图。
+    if isinstance(expected, dict) and isinstance(expected.get("images"), list) and isinstance(expected.get("tables"), list):
+        issues.extend(_table_picture_overlap_issues(slide.shapes))
     notes = ""
     notes_error = None
     try:
@@ -1157,11 +1193,15 @@ def verify_pptx(path, expected_slides=None, expected_slide_count=None):
         result["reopened"] = False
         result["problems"].append(f"PPTX 重开失败: {exc}")
         return result
-    expected_count = expected_slide_count
+    # 显式任务页数与 source/expectations 页数是两个独立约束；后者不能覆盖前者。
+    expected_counts = []
+    if expected_slide_count is not None:
+        expected_counts.append(("显式预期", expected_slide_count))
     if expected_slides is not None:
-        expected_count = len(expected_slides)
-    if expected_count is not None and result["slide_count"] != expected_count:
-        result["problems"].append(f"页数 {result['slide_count']} != 预期 {expected_count}")
+        expected_counts.append(("source/expectations", len(expected_slides)))
+    for label, expected_count in expected_counts:
+        if result["slide_count"] != expected_count:
+            result["problems"].append(f"页数 {result['slide_count']} != {label} {expected_count}")
     if expected_slides is None:
         result["content_verified"] = None
         result["limitations"] = ["未提供 source/expectations，文本、备注与图片只盘点，不能声明无遗漏"]
@@ -1293,12 +1333,17 @@ def _pdf_page_count(path):
         data = Path(path).read_bytes()
         if not data.startswith(b"%PDF-"):
             raise ValueError("缺少 PDF 文件头")
-        count = len(re.findall(rb"/Type\s*/Page(?!s)\b", data))
+        # 只扫描对象字典，排除 stream 内碰巧出现的 /Type /Page；相同对象号按最后版本计数。
+        objects = {}
+        for match in re.finditer(rb"(\d+)\s+(\d+)\s+obj\b(.*?)endobj", data, re.DOTALL):
+            body = re.sub(rb"stream\r?\n.*?endstream", b"", match.group(3), flags=re.DOTALL)
+            objects[(int(match.group(1)), int(match.group(2)))] = body
+        count = sum(bool(re.search(rb"/Type\s*/Page(?!s)\b", body)) for body in objects.values())
         if count < 1:
             raise ValueError("未找到未压缩的页对象")
         return {
             "ok": True, "page_count": count, "method": "binary-page-object-scan",
-            "limitation": "无 PDF 解析器；仅扫描未压缩 /Type /Page 对象，对象流压缩 PDF 可能不可用",
+            "limitation": "无 PDF 解析器；仅扫描未压缩页对象字典并排除 stream，对象流压缩 PDF 可能不可用",
         }
     except Exception as exc:
         return {"ok": False, "error": f"无可用 PDF 解析器且二进制回退失败: {exc}"}
@@ -1314,13 +1359,51 @@ def _png_files(path):
 def _validate_png(path):
     try:
         data = Path(path).read_bytes()
-        if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n") or data[12:16] != b"IHDR":
-            raise ValueError("PNG signature/IHDR 无效")
-        width = int.from_bytes(data[16:20], "big")
-        height = int.from_bytes(data[20:24], "big")
-        if width <= 0 or height <= 0 or b"IEND" not in data[-16:]:
-            raise ValueError("PNG 尺寸或 IEND 无效")
-        return {"path": str(path), "ok": True, "width": width, "height": height}
+        if len(data) < 45 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("PNG signature 无效或文件过短")
+        offset = 8
+        width = height = None
+        seen_idat = False
+        seen_iend = False
+        chunk_count = 0
+        while offset < len(data):
+            if offset + 12 > len(data):
+                raise ValueError("PNG chunk 头/尾被截断")
+            length = int.from_bytes(data[offset:offset + 4], "big")
+            chunk_type = data[offset + 4:offset + 8]
+            end = offset + 12 + length
+            if end > len(data):
+                raise ValueError(f"PNG {chunk_type!r} chunk 被截断")
+            payload = data[offset + 8:offset + 8 + length]
+            declared_crc = int.from_bytes(data[offset + 8 + length:end], "big")
+            actual_crc = zlib.crc32(payload, zlib.crc32(chunk_type)) & 0xFFFFFFFF
+            if declared_crc != actual_crc:
+                raise ValueError(f"PNG {chunk_type!r} chunk CRC 不匹配")
+            if chunk_count == 0 and chunk_type != b"IHDR":
+                raise ValueError("PNG 首个 chunk 不是 IHDR")
+            if chunk_type == b"IHDR":
+                if chunk_count != 0 or length != 13:
+                    raise ValueError("PNG IHDR 位置或长度无效")
+                width = int.from_bytes(payload[0:4], "big")
+                height = int.from_bytes(payload[4:8], "big")
+                if width <= 0 or height <= 0:
+                    raise ValueError("PNG 尺寸无效")
+            elif chunk_type == b"IDAT":
+                seen_idat = True
+            elif chunk_type == b"IEND":
+                if length != 0 or end != len(data):
+                    raise ValueError("PNG IEND 长度或文件结尾无效")
+                seen_iend = True
+            offset = end
+            chunk_count += 1
+            if seen_iend:
+                break
+        if width is None or not seen_idat or not seen_iend:
+            raise ValueError("PNG 缺少有效 IHDR/IDAT/IEND")
+        return {
+            "path": str(path), "ok": True, "width": width, "height": height,
+            "method": "chunk-structure-and-crc",
+        }
     except Exception as exc:
         return {"path": str(path), "ok": False, "error": str(exc)}
 
@@ -1686,6 +1769,85 @@ def finalize_result(case_path, draft_path, output_path):
     return result
 
 
+def execute_pipeline(source, template, mapping, case, pdf, png_dir,
+                     out="/app/output/deck.pptx", report="/app/work/deck.adaptation.json",
+                     result="/app/output/result.json", draft="/app/work/result_draft.json",
+                     verification="/app/work/verification.json", outline=None, expected_slides=None):
+    """串接 adapt→verify→finalize；不替代渲染器，也不会把缺失导出件写成 success。"""
+    resolve = lambda value: str(Path(value).expanduser().resolve()) if value is not None else None
+    source, template, mapping, case = map(resolve, (source, template, mapping, case))
+    out, report, result, draft, verification = map(resolve, (out, report, result, draft, verification))
+    pdf, png_dir, outline = map(resolve, (pdf, png_dir, outline))
+    adaptation = None
+    try:
+        adaptation = adapt_deck(source, template, mapping, out, outline, report)
+    except Exception as exc:
+        adaptation = {
+            "ok": False, "source": source, "template": template, "deck": out,
+            "slide_count": 0, "slides": [], "deviations": [],
+            "error": f"adapt 失败: {exc}",
+        }
+        _write_json(report, adaptation)
+    actual_slide_count = adaptation.get("slide_count", 0)
+    wanted_slide_count = expected_slides if expected_slides is not None else actual_slide_count
+    try:
+        checked = verify_artifacts(
+            pptx=out, pdf=pdf, png_dir=png_dir, source=source, expectations=report,
+            expected_slides=wanted_slide_count, template=template,
+            _allow_implicit_expectations=False,
+        )
+    except Exception as exc:
+        checked = {
+            "ok": False, "status": "partial", "render_ok": False, "matches_pptx": False,
+            "visual_qc": None, "problems": [f"verify-artifacts 异常: {exc}"],
+        }
+    _write_json(verification, checked)
+    try:
+        case_id = _load_json(case).get("case_id")
+    except Exception:
+        case_id = None
+    ready = bool(adaptation.get("ok") and checked.get("ok"))
+    reasons = []
+    if adaptation.get("error"):
+        reasons.append(str(adaptation["error"]))
+    reasons.extend(str(item) for item in checked.get("problems", []))
+    template_map_path = str(Path(out).parent / "template_map.json")
+    result_draft = {
+        "case_id": case_id,
+        "status": "success" if ready else "partial",
+        "source": {"path": source},
+        "template": {"path": template},
+        "mapping": {"path": mapping},
+        "adaptation_report": {"path": report},
+        "expected_slides": wanted_slide_count,
+        "template_map": {"path": template_map_path},
+        "deck": {
+            "path": out, "slide_count": actual_slide_count,
+            "editable": bool(checked.get("pptx", {}).get("reopened")),
+            "inheritance_ok": bool(adaptation.get("inheritance_ok")),
+        },
+        "export": {
+            "path": pdf, "render_ok": checked.get("render_ok"),
+            "matches_pptx": checked.get("matches_pptx"),
+            "matches_scope": "page_count_and_png_count",
+        },
+        "png_dir": png_dir,
+        "verification": {"path": verification, "visual_qc": None},
+        "deviations": adaptation.get("deviations", []),
+        "uncertainty": ["程序未执行逐页人工视觉审查；需在渲染件中复核正文可读字号、字体替换与细节"],
+        "unreported": [], "conflicts": [],
+        "change_log": [
+            {"action": "adapt", "report": report},
+            {"action": "verify-artifacts", "report": verification},
+        ],
+    }
+    if not ready:
+        result_draft["status_reason"] = "；".join(dict.fromkeys(reasons)) or "adapt/verify 未完成"
+    _write_json(draft, result_draft)
+    # result.json 仍只由既有 finalize 写入，execute 不绕过契约与独立复验。
+    return finalize_result(case, draft, result)
+
+
 def main(argv=None):
     _utf8_stdio()
     parser = argparse.ArgumentParser(description="academic-ppt-template-fit helper")
@@ -1720,6 +1882,21 @@ def main(argv=None):
     command.add_argument("--outline", help="可选输入大纲 JSON；否则读取 source 每页内容")
     command.add_argument("--out", required=True)
     command.add_argument("--report", help="默认 <out>.adaptation.json")
+
+    command = sub.add_parser("execute", help="adapt→verify→finalize；渲染后重复同一命令完成最终核验")
+    command.add_argument("--source", required=True)
+    command.add_argument("--template", required=True)
+    command.add_argument("--mapping", required=True)
+    command.add_argument("--case", default="/input/case.json")
+    command.add_argument("--outline", help="可选大纲；缺省读取 source")
+    command.add_argument("--pdf", required=True, help="真实渲染 PDF 的目标路径；暂缺时会 honest partial")
+    command.add_argument("--png-dir", required=True, help="真实逐页 PNG 目录；暂缺时会 honest partial")
+    command.add_argument("--out", default="/app/output/deck.pptx")
+    command.add_argument("--report", default="/app/work/deck.adaptation.json")
+    command.add_argument("--draft", default="/app/work/result_draft.json")
+    command.add_argument("--verification", default="/app/work/verification.json")
+    command.add_argument("--result", default="/app/output/result.json")
+    command.add_argument("--expected-slides", type=int, help="任务固定页数；缺省用 source/outline 页数")
 
     command = sub.add_parser("verify-artifacts")
     command.add_argument("--pptx", required=True)
@@ -1760,6 +1937,16 @@ def main(argv=None):
             result = adapt_deck(args.source, args.template, args.mapping, args.out, args.outline, args.report)
             _emit(result)
             return 0 if result.get("ok") else 2
+        if args.cmd == "execute":
+            result = execute_pipeline(
+                source=args.source, template=args.template, mapping=args.mapping,
+                case=args.case, outline=args.outline, pdf=args.pdf, png_dir=args.png_dir,
+                out=args.out, report=args.report, draft=args.draft,
+                verification=args.verification, result=args.result,
+                expected_slides=args.expected_slides,
+            )
+            _emit(result)
+            return 0  # 与 finalize 一致：结果已落盘，完成度由 status 表达
         if args.cmd == "verify-artifacts":
             result = verify_artifacts(
                 args.pptx, args.pdf, args.png_dir, args.source,

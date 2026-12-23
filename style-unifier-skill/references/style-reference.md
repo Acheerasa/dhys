@@ -32,7 +32,15 @@
 - 布局朝向：方位/方向/相对位置保留，不镜像、不旋转、不重排。
 - 科学内容：标签、数值、连接关系、图例含义原样保留；只允许统一画法/配色/字体/图标。
 
-## 4. 一致性检查表（逐图）
+## 4. 可审计交付标记与收束
+
+- 独立 `asset_map.json` 使用 `mapping[].stages` 记录对象在每张图中的数量；`style_config` 指向同一份 `style.json`。素材与 `#fragment` 必须真实存在，且与 `style.asset_map` 不冲突。
+- 输出 SVG 根元素写 `data-figure-id`、`data-style-id`、`data-orientation`；科学节点使用唯一 `data-node-id`；指定对象使用 `data-object` 和 `data-asset`。标记用于审计，不得借此增删或修改科学元素。
+- 每图 `baseline.case_pointer` 指向 case 中的原图规格，或由源 SVG/明确 evidence 提供节点数与朝向；`visual_review` 必须在实际读图后填写，机器不能代替科学和视觉判断。
+- 最后运行 `python /skills/weekly-skill/scripts/style.py execute --case /input/case.json --manifest /app/work/delivery.json --output-dir /app/output`。它总是写 `result.json` 与 `contract_audit.json`；失败为 `partial`，不能手工伪装成 success。
+- 只复查现有结果用 `audit --case ... --result ... --output-dir ...`。机器范围包括 SVG/PNG 可解析、真实文件与引用、节点/朝向/对象计数、case_id 和 output_contract，不包括自动审美或科学真伪判断。
+
+## 5. 一致性检查表（逐图）
 
 - [ ] 同对象 → 同素材（一一对应，无近似替代）
 - [ ] 同对象 → 同颜色（hex 逐位一致）
@@ -42,7 +50,7 @@
 - [ ] 色盲安全 + 灰度可辨
 - [ ] SVG 可编辑（文本格式，font-family 与 hex 可检索）
 
-## 5. 色盲安全配色（Okabe-Ito）
+## 6. 色盲安全配色（Okabe-Ito）
 
 | 名称 | HEX | 感知亮度 |
 |---|---|---|
@@ -54,7 +62,7 @@
 
 绿(0.48)与红(0.44)在灰度下偏近，同图同用时加形状/线型区分。
 
-## 6. 常见失败（必须避免）
+## 7. 常见失败（必须避免）
 
 1. 配色写「蓝色/深蓝」等模糊词，无法精确复用。
 2. 同一对象在不同图里用了不同素材/近似色。
@@ -66,3 +74,4 @@
 8. 样式配置不可复用，新图无法沿用。
 9. 色盲/灰度不可辨。
 10. 素材缺失时擅自创造对象或猜测含义。
+11. 只写草稿而漏掉 `execute`，或 result/审计声称成功但 PNG、SVG、素材引用、节点/朝向基线实际不存在。

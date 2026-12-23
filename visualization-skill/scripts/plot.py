@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """Deterministic scientific plotting, validation, and explicit finalization.
 
-Only ``finalize`` writes result.json.  ``chart --purpose --structure`` remains a
-recommendation mode; ``chart --data ...`` executes a real Matplotlib plot and
-writes a draft plus reproducibility artifacts.
+Only ``finalize`` writes result.json.  ``execute`` is a one-call compound that
+runs a real chart and then finalizes it. ``chart --purpose --structure`` remains
+a recommendation mode; ``chart --data ...`` writes a draft plus artifacts.
 """
 
 from __future__ import annotations
@@ -472,186 +472,18 @@ def _case_id_from(path):
     return case.get("case_id") if isinstance(case, dict) else None
 
 
-def _path_identity(path):
-    return os.path.normcase(str(Path(path).resolve()))
-
-
-def _draft_path_identities(draft, draft_path):
-    """Resolve declared draft artifacts without discarding repeated references."""
-    identities = set()
-    for _, reference in _artifact_references(draft):
-        candidate = Path(reference)
-        if not candidate.is_absolute():
-            candidate = Path(draft_path).parent / candidate
-        identities.add(_path_identity(candidate))
-    return identities
-
-
-def _planned_artifact_paths(args, out, pdf):
-    stem = out.stem
-    return [
-        out, pdf,
-        out.parent / f"{stem}_plot.py",
-        out.parent / f"{stem}_data{Path(args.data).suffix.lower()}",
-        out.parent / f"{stem}_plot_data.json",
-        out.parent / f"{stem}_caption.md",
-        out.parent / f"{stem}_invocation.json",
-    ]
-
-
-def _load_append_draft(args, draft, out, pdf, current_case_id):
-    """Fail before drawing if append would mix cases or overwrite an artifact."""
-    if not args.append or not draft.exists():
-        return None
-    try:
-        with draft.open("r", encoding="utf-8") as handle:
-            existing = json.load(handle)
-    except Exception as exc:
-        raise ChartError(f"--append could not read existing draft: {exc}")
-    if not isinstance(existing, dict):
-        raise ChartError("--append existing draft must be a JSON object")
-    if ("case_id" not in existing or type(existing.get("case_id")) is not type(current_case_id)
-            or existing.get("case_id") != current_case_id):
-        raise ChartError("--append draft.case_id must exactly match this chart case_id (including JSON type)")
-    if existing.get("status") != "success":
-        raise ChartError("--append requires an existing successful draft; resolve its partial/failure status first")
-    existing_paths = _draft_path_identities(existing, draft)
-    for planned in _planned_artifact_paths(args, out, pdf):
-        if _path_identity(planned) in existing_paths:
-            raise ChartError(f"--append duplicate artifact path would overwrite an existing declaration: {planned.resolve()}")
-    return existing
-
-
-def _chart_run(result, index):
-    figures = result.get("figures", [])
-    figure_name = Path(figures[0]["path"]).name if figures and isinstance(figures[0], dict) else f"chart_{index}"
-    run = {"chart_index": index, "figure_name": figure_name}
-    for key in ("data_summary", "data_preparation", "chart_selection", "encoding", "annotation",
-                "caption", "readability", "figures", "evidence"):
-        if key in result:
-            run[key] = result[key]
-    return run
-
-
-def _merge_artifact_lists(previous, current, label):
-    merged = list(previous) + list(current)
-    seen = {}
-    for entry in merged:
-        reference = entry.get("path") if isinstance(entry, dict) else entry if isinstance(entry, str) else None
-        if not reference:
-            continue
-        identity = _path_identity(reference)
-        if identity in seen:
-            raise ChartError(f"--append duplicate {label} path is not allowed: {reference}")
-        seen[identity] = reference
-    return merged
-
-
-def _aggregate_readability(runs):
-    records = [run.get("readability", {}) for run in runs]
-    failed = []
-    for run, readability in zip(runs, records):
-        gray = readability.get("grayscale") if isinstance(readability, dict) else None
-        check = str(readability.get("grayscale_check", "")).lower() if isinstance(readability, dict) else ""
-        if ((isinstance(gray, dict) and gray.get("distinguishable") is False)
-                or check in {"failed", "fail", "failed_color_only"}):
-            failed.append((run, readability))
-    collisions = []
-    for run, readability in failed:
-        gray = readability.get("grayscale", {})
-        collisions.append({"chart_index": run["chart_index"], "figure_name": run["figure_name"],
-                           "collisions": gray.get("collisions", []) if isinstance(gray, dict) else []})
-    if failed:
-        fallbacks = [r.get("redundant_encoding", {}) for _, r in failed]
-        applied = all(isinstance(f, dict) and f.get("required") and f.get("applied") for f in fallbacks)
-        kinds = sorted({str(f.get("kind")) for f in fallbacks if isinstance(f, dict) and f.get("kind")})
-        overall = "redundant_encoding_applied" if applied else "failed_color_only"
-        grayscale_check = "failed_color_only"
-    else:
-        overall_values = [str(r.get("overall", "")).lower() for r in records]
-        overall = "pass" if all(v in {"pass", "passed", "ok", "success"} for v in overall_values) else "review_required"
-        grayscale_check = "passed" if overall == "pass" else "mixed"
-        applied = False
-        kinds = []
-    font_sizes = [r.get("min_font_pt") for r in records
-                  if isinstance(r, dict) and isinstance(r.get("min_font_pt"), (int, float))]
-    return {
-        "palette": "per-chart; see chart_runs",
-        "grayscale": {"distinguishable": not failed, "collisions": collisions,
-                      "aggregation": "any_chart_failure_controls"},
-        "grayscale_check": grayscale_check,
-        "overall": overall,
-        "redundant_encoding": {
-            "required": bool(failed),
-            "applied": bool(failed) and applied,
-            "kind": ", ".join(kinds) if kinds else None,
-            "rule": "每个灰度碰撞图都必须实际应用冗余编码；任一失败不得聚合为 pass",
-        },
-        "min_font_pt": min(font_sizes) if font_sizes else None,
-    }
-
-
-def _combined_caption(runs):
-    return "\n\n".join(f"Figure file: {run['figure_name']}\n\n{run.get('caption', '')}" for run in runs)
-
-
-def _merge_append_result(existing, new):
-    if "chart_runs" in existing:
-        previous_runs = existing["chart_runs"]
-        if (not isinstance(previous_runs, list) or not previous_runs
-                or not all(isinstance(run, dict) for run in previous_runs)):
-            raise ChartError("--append existing chart_runs must be a non-empty list of objects")
-        runs = [dict(run) for run in previous_runs]
-    else:
-        runs = [_chart_run(existing, 1)]
-    runs.append(_chart_run(new, len(runs) + 1))
-
-    merged = dict(existing)
-    merged["case_id"] = new["case_id"]
-    merged["status"] = "success"
-    merged.pop("status_reason", None)
-    merged["figures"] = _merge_artifact_lists(existing.get("figures", []), new["figures"], "figure")
-    merged["evidence"] = _merge_artifact_lists(existing.get("evidence", []), new["evidence"], "evidence")
-    for key in ("uncertainty", "unreported", "conflicts", "change_log"):
-        previous = existing.get(key, [])
-        current = new.get(key, [])
-        if isinstance(previous, list) and isinstance(current, list):
-            merged[key] = previous + current
-    merged["chart_runs"] = runs
-    # Keep familiar top-level contract fields and their original types.  The
-    # first chart remains the compatibility view; every per-chart value is explicit.
-    for key in ("data_summary", "data_preparation", "chart_selection", "encoding", "annotation"):
-        first = runs[0].get(key)
-        aggregate = dict(first) if isinstance(first, dict) else {"value": first}
-        aggregate["aggregate_scope"] = "first-chart compatibility fields; see per_chart and chart_runs"
-        aggregate["per_chart"] = [
-            {"chart_index": run["chart_index"], "figure_name": run["figure_name"], "value": run.get(key)}
-            for run in runs
-        ]
-        merged[key] = aggregate
-    merged["caption"] = _combined_caption(runs)
-    merged["readability"] = _aggregate_readability(runs)
-    merged.setdefault("change_log", []).append(
-        f"Appended chart {len(runs)} ({runs[-1]['figure_name']}); all chart_runs and artifact paths retained."
-    )
-    return merged
-
-
 def execute_chart(args):
     if not _HAVE_MPL:
         raise ChartError("Matplotlib/NumPy are required for actual chart mode")
-    current_case_id = _case_id_from(args.case)
+    rows, fields, source = _read_data(args.data, args.table, args.query)
+    chart_type = args.type
+    _require_fields(fields, [args.group] if chart_type == "heatmap" else [args.x, args.y, args.group])
     out = Path(args.out)
     if out.suffix.lower() != ".png":
         raise ChartError("--out must name a .png file")
     pdf = Path(args.pdf) if args.pdf else out.with_suffix(".pdf")
     if pdf.suffix.lower() != ".pdf":
         raise ChartError("--pdf must name a .pdf file")
-    draft = Path(args.draft) if args.draft else out.with_suffix(".draft.json")
-    existing = _load_append_draft(args, draft, out, pdf, current_case_id)
-    rows, fields, source = _read_data(args.data, args.table, args.query)
-    chart_type = args.type
-    _require_fields(fields, [args.group] if chart_type == "heatmap" else [args.x, args.y, args.group])
     out.parent.mkdir(parents=True, exist_ok=True)
     pdf.parent.mkdir(parents=True, exist_ok=True)
     publication_setup(args.width, args.height, 8)
@@ -848,7 +680,7 @@ def execute_chart(args):
     _json_dump(invocation_path, {"python": sys.executable, "script": str(script_path.resolve()),
                                  "arguments": vars(args), "matplotlib": matplotlib.__version__})
     result = {
-        "case_id": current_case_id,
+        "case_id": _case_id_from(args.case),
         "status": "success",
         "data_summary": {**source, "n_plotted": n_plotted,
                          "fields": [{"name": f, "role": "x" if f == args.x else "y" if f == args.y else "group" if f == args.group else "unused"} for f in fields]},
@@ -872,8 +704,7 @@ def execute_chart(args):
         "uncertainty": ["Units and variable semantics require the input data dictionary; none were inferred."],
         "unreported": [], "conflicts": [], "change_log": [],
     }
-    if existing is not None:
-        result = _merge_append_result(existing, result)
+    draft = Path(args.draft) if args.draft else out.with_suffix(".draft.json")
     _json_dump(draft, result)
     return {"status": "success", "draft": str(draft.resolve()), "figures": figures,
             "script": str(script_path.resolve()), "caption": str(caption_path.resolve())}
@@ -948,6 +779,7 @@ def _looks_like_path(value):
 
 
 def _artifact_references(value, parent_key=""):
+    """Return (key, reference, declaring object) for every artifact reference."""
     refs = []
     path_keys = {"path", "file", "artifact", "output_path", "report_path", "script_path", "snapshot_path", "caption_path", "checkpoint", "numbers_from"}
     if isinstance(value, dict):
@@ -955,15 +787,15 @@ def _artifact_references(value, parent_key=""):
             normalized = key.lower()
             if normalized in path_keys or normalized.endswith("_path"):
                 if isinstance(item, str):
-                    refs.append((key, item))
+                    refs.append((key, item, value))
             elif normalized in {"report", "script", "snapshot"} and _looks_like_path(item):
-                refs.append((key, item))
+                refs.append((key, item, value))
             elif normalized == "source" and "claim" in value and _looks_like_path(item):
-                refs.append((key, item))
+                refs.append((key, item, value))
             elif normalized in {"figures", "artifacts", "outputs"} and isinstance(item, list):
                 for child in item:
                     if isinstance(child, str) and _looks_like_path(child):
-                        refs.append((key, child))
+                        refs.append((key, child, value))
                     else:
                         refs.extend(_artifact_references(child, key))
             elif isinstance(item, (dict, list)):
@@ -1124,7 +956,7 @@ def finalize(case_path, draft_path, output_path):
 
     artifact_checks = []
     seen = set()
-    for key, reference in _artifact_references(result):
+    for key, reference, declaration in _artifact_references(result):
         candidate = _resolve_artifact(reference, output_path, draft_path)
         normalized = str(candidate.resolve())
         if (key, normalized) in seen:
@@ -1134,6 +966,13 @@ def finalize(case_path, draft_path, output_path):
         artifact_checks.append({"key": key, "declared": reference, "resolved": normalized, "exists_nonempty": exists})
         if not exists:
             errors.append(f"referenced artifact missing or empty ({key}): {reference}")
+            continue
+        declared_sha = declaration.get("sha256")
+        if declared_sha and declared_sha != _sha256(candidate):
+            errors.append(f"referenced artifact sha256 differs from file ({key}): {reference}")
+        declared_bytes = declaration.get("bytes")
+        if declared_bytes is not None and declared_bytes != candidate.stat().st_size:
+            errors.append(f"referenced artifact bytes differ from file ({key}): {reference}")
     figure_errors, figure_checks = _validate_figures(result, output_path, draft_path)
     errors.extend(figure_errors)
     if result.get("status") == "success" and not result.get("figures"):
@@ -1175,11 +1014,17 @@ def main(argv=None):
     chart.add_argument("--data"); chart.add_argument("--type", choices=["histogram", "boxplot", "bar", "line", "scatter", "heatmap"])
     chart.add_argument("--out"); chart.add_argument("--x"); chart.add_argument("--y"); chart.add_argument("--group")
     chart.add_argument("--pdf"); chart.add_argument("--draft"); chart.add_argument("--case")
-    chart.add_argument("--append", action="store_true",
-                       help="append a distinct same-case chart to an existing successful draft; default is overwrite")
     chart.add_argument("--table"); chart.add_argument("--query")
     chart.add_argument("--errorbar", choices=["sd", "sem", "ci95"])
     chart.add_argument("--dpi", type=int, default=300); chart.add_argument("--width", type=float, default=3.5); chart.add_argument("--height", type=float, default=2.8)
+    run = sub.add_parser("execute", help="run one real chart, then finalize result.json in the same call")
+    run.add_argument("--case", required=True); run.add_argument("--data", required=True)
+    run.add_argument("--type", required=True, choices=["histogram", "boxplot", "bar", "line", "scatter", "heatmap"])
+    run.add_argument("--out", required=True); run.add_argument("--x"); run.add_argument("--y"); run.add_argument("--group")
+    run.add_argument("--pdf"); run.add_argument("--draft", required=True); run.add_argument("--output", required=True)
+    run.add_argument("--table"); run.add_argument("--query")
+    run.add_argument("--errorbar", choices=["sd", "sem", "ci95"])
+    run.add_argument("--dpi", type=int, default=300); run.add_argument("--width", type=float, default=3.5); run.add_argument("--height", type=float, default=2.8)
     gray = sub.add_parser("grayscale"); gray.add_argument("--colors", nargs="+", default=OKABE_ITO_SEQ)
     palette = sub.add_parser("palette"); palette.add_argument("--n", type=int, default=7)
     errorbar = sub.add_parser("errorbar"); errorbar.add_argument("--type", required=True, choices=["sd", "sem", "ci95"]); errorbar.add_argument("--values", nargs="+", type=float, required=True)
@@ -1191,6 +1036,27 @@ def main(argv=None):
     def emit(value):
         print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
 
+    if args.cmd == "execute":
+        try:
+            if args.errorbar and args.type != "bar":
+                raise ChartError("--errorbar is implemented only for aggregated bar charts; other charts do not invent errors")
+            execute_chart(args)
+        except Exception as exc:
+            failure = {"case_id": _case_id_from(args.case) if Path(args.case).is_file() else None,
+                       "status": "partial", "status_reason": f"chart execution failed: {exc}", "figures": []}
+            try:
+                _json_dump(args.draft, failure)
+            except Exception as write_exc:
+                print(f"execute could not write partial draft: {write_exc}", file=sys.stderr)
+                return 2
+            print(f"chart failed; finalizing honest partial result: {exc}", file=sys.stderr)
+        try:
+            result = finalize(args.case, args.draft, args.output)
+            emit(result)
+            return 0 if result["status"] == "success" else 1
+        except Exception as exc:
+            print(f"execute finalize failed before verified output: {exc}", file=sys.stderr)
+            return 2
     if args.cmd == "chart":
         try:
             if args.data:
@@ -1200,7 +1066,7 @@ def main(argv=None):
                     raise ChartError("--errorbar is implemented only for aggregated bar charts; other charts do not invent errors")
                 result = execute_chart(args)
             elif args.purpose and args.structure:
-                if any([args.type, args.out, args.x, args.y, args.group, args.append]):
+                if any([args.type, args.out, args.x, args.y, args.group]):
                     raise ChartError("recommendation mode accepts only --purpose and --structure")
                 result = recommend_chart(args.purpose, args.structure)
             else:
@@ -1208,8 +1074,7 @@ def main(argv=None):
             emit(result)
             return 0
         except Exception as exc:
-            # A failed append must never replace the last valid accumulated draft.
-            if args.data and args.draft and not (args.append and Path(args.draft).is_file()):
+            if args.data and args.draft:
                 failure = {"case_id": _case_id_from(args.case) if args.case and Path(args.case).is_file() else None,
                            "status": "partial", "status_reason": f"chart execution failed: {exc}", "figures": []}
                 try:

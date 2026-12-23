@@ -78,6 +78,8 @@ def make_pptx(path, notes=True):
  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>
  <p:sp><p:txBody><a:p><a:r><a:t>第一页备注</a:t></a:r></a:p></p:txBody></p:sp>
  </p:spTree></p:cSld></p:notes>"""
+    slide2_rels = slide1_rels.replace("notesSlide1.xml", "notesSlide2.xml")
+    notes2_xml = notes_xml.replace("第一页备注", "第二页备注")
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("[Content_Types].xml", "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'/>")
         archive.writestr("ppt/presentation.xml", presentation)
@@ -86,7 +88,9 @@ def make_pptx(path, notes=True):
         archive.writestr("ppt/slides/slide2.xml", slide2)
         if notes:
             archive.writestr("ppt/slides/_rels/slide1.xml.rels", slide1_rels)
+            archive.writestr("ppt/slides/_rels/slide2.xml.rels", slide2_rels)
             archive.writestr("ppt/notesSlides/notesSlide1.xml", notes_xml)
+            archive.writestr("ppt/notesSlides/notesSlide2.xml", notes2_xml)
 
 
 class DeckEditTests(unittest.TestCase):
@@ -190,6 +194,88 @@ class DeckEditTests(unittest.TestCase):
         self.assertFalse(failed["ok"])
         self.assertFalse(failed["render_ok"])
 
+    def test_png_structure_rejects_truncation_and_crc_damage(self):
+        valid = self.root / "valid.png"
+        make_png(valid, width=2, height=3)
+        report = deckedit._png_report([valid])
+        self.assertEqual(report["valid_count"], 1)
+        self.assertEqual((report["files"][0]["width"], report["files"][0]["height"]), (2, 3))
+
+        truncated = self.root / "truncated.png"
+        truncated.write_bytes(valid.read_bytes()[:24])
+        damaged = self.root / "damaged.png"
+        raw = bytearray(valid.read_bytes())
+        raw[29] ^= 1  # IHDR CRC；保持文件头、payload 和尺寸不变。
+        damaged.write_bytes(raw)
+        failed = deckedit._png_report([truncated, damaged])
+        self.assertEqual(failed["valid_count"], 0)
+        self.assertIn("截断", failed["files"][0]["error"])
+        self.assertIn("CRC", failed["files"][1]["error"])
+
+    def test_verify_rejects_zero_slides_and_dangling_notes_relationship(self):
+        empty = self.root / "empty.pptx"
+        with zipfile.ZipFile(empty, "w") as archive:
+            archive.writestr("[Content_Types].xml", "<Types/>")
+            archive.writestr(
+                "ppt/presentation.xml",
+                "<p:presentation xmlns:p='http://schemas.openxmlformats.org/presentationml/2006/main'><p:sldIdLst/></p:presentation>",
+            )
+            archive.writestr(
+                "ppt/_rels/presentation.xml.rels",
+                "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'/>",
+            )
+        report = deckedit.verify_artifacts(empty)
+        self.assertFalse(report["ok"])
+        self.assertIn("不含任何页面", report["issues"][0])
+
+        deck = self.root / "broken-notes.pptx"
+        make_pptx(deck)
+        with zipfile.ZipFile(deck, "r") as archive:
+            members = {name: archive.read(name) for name in archive.namelist()}
+        del members["ppt/notesSlides/notesSlide2.xml"]
+        with zipfile.ZipFile(deck, "w") as archive:
+            for name, data in members.items():
+                archive.writestr(name, data)
+        broken = deckedit.verify_artifacts(deck)
+        self.assertFalse(broken["ok"])
+        self.assertTrue(any("notesSlide 部件不存在" in issue for issue in broken["issues"]))
+
+    def test_stdlib_notes_ignore_slide_number_and_require_real_body(self):
+        ns = {
+            "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+            "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+        }
+        root = deckedit._xml(b"""<p:notes xmlns:p='http://schemas.openxmlformats.org/presentationml/2006/main'
+ xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main'><p:cSld><p:spTree>
+ <p:sp><p:nvSpPr><p:nvPr><p:ph type='sldNum'/></p:nvPr></p:nvSpPr>
+ <p:txBody><a:p><a:r><a:t>2</a:t></a:r></a:p></p:txBody></p:sp>
+ <p:sp><p:nvSpPr><p:nvPr><p:ph type='body'/></p:nvPr></p:nvSpPr>
+ <p:txBody><a:p><a:r><a:t>real speaker note</a:t></a:r></a:p></p:txBody></p:sp>
+ </p:spTree></p:cSld></p:notes>""")
+        self.assertEqual(deckedit._stdlib_notes_texts(root, ns), ["real speaker note"])
+        for shape in root.findall(".//p:sp", ns):
+            if shape.find("p:nvSpPr/p:nvPr/p:ph", ns).attrib.get("type") == "body":
+                root.find(".//p:spTree", ns).remove(shape)
+        self.assertEqual(deckedit._stdlib_notes_texts(root, ns), [])
+
+    def test_verify_cli_malformed_png_returns_one_without_touching_success(self):
+        deck = self.root / "deck.pptx"
+        make_pptx(deck)
+        png = self.root / "truncated.png"
+        make_png(png)
+        png.write_bytes(png.read_bytes()[:24])
+        report = self.root / "verification.json"
+        previous = self.root / "result.json"
+        previous.write_text('{"status":"success"}\n', encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            code = deckedit.main([
+                "verify-artifacts", "--deck", str(deck), "--png", str(png),
+                "--out", str(report),
+            ])
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(report.read_text(encoding="utf-8"))["ok"])
+        self.assertEqual(previous.read_text(encoding="utf-8"), '{"status":"success"}\n')
+
     def test_finalize_success_and_strict_failures(self):
         deck = self.root / "deck.pptx"
         make_pptx(deck)
@@ -206,6 +292,10 @@ class DeckEditTests(unittest.TestCase):
             "status": "success",
             "narrative": {"question": "Q", "method": "M", "conclusion": "C"},
             "deck": {"path": str(deck), "slide_count": 2, "editable": True},
+            "evidence_map": [
+                {"page": 1, "source": "论文 p.1", "verified": True},
+                {"page": 2, "source": "论文图2, p.4", "verified": True},
+            ],
         }
         case_path, draft_path = self.root / "case.json", self.root / "draft.json"
         write_json(case_path, case)
@@ -235,6 +325,36 @@ class DeckEditTests(unittest.TestCase):
         unrecognized = deckedit.finalize_result(case_path, draft_path, output)
         self.assertEqual(unrecognized["status"], "partial")
         self.assertIn("output_contract", unrecognized["status_reason"])
+
+    def test_finalize_requires_notes_and_complete_evidence_on_every_page(self):
+        deck = self.root / "deck.pptx"
+        make_pptx(deck, notes=False)
+        case_path = self.root / "case.json"
+        draft_path = self.root / "draft.json"
+        write_json(case_path, {"case_id": "C", "output_contract": {"artifacts": ["pptx"]}})
+        draft = {
+            "case_id": "C", "status": "success", "deck": {"path": str(deck)},
+            "evidence_map": [{"page": 1, "source": "p.1"}, {"page": 2, "source": ""}],
+        }
+        write_json(draft_path, draft)
+        result = deckedit.finalize_result(case_path, draft_path, self.root / "result.json")
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("以下页面缺备注：[1, 2]", result["status_reason"])
+        self.assertIn("缺非空 source/sources", result["status_reason"])
+
+        make_pptx(deck)
+        draft["evidence_map"] = [{"page": 1, "source": "p.1"}]
+        write_json(draft_path, draft)
+        result = deckedit.finalize_result(case_path, draft_path, self.root / "result.json")
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("evidence_map 未覆盖页面：[2]", result["status_reason"])
+
+        evidence_file = self.root / "evidence.json"
+        write_json(evidence_file, {"1": "p.1", "2": "图2, p.4"})
+        draft["evidence_map"] = str(evidence_file)
+        write_json(draft_path, draft)
+        result = deckedit.finalize_result(case_path, draft_path, self.root / "result.json")
+        self.assertEqual(result["status"], "success", result.get("status_reason"))
 
     def test_finalize_rejects_missing_export_and_self_reported_render_success(self):
         deck = self.root / "deck.pptx"
@@ -519,6 +639,25 @@ class DeckEditTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不存在"):
             deckedit._replacement_image("missing.png", self.root)
 
+    def test_replacement_image_parser_success_and_failure_are_explicit(self):
+        image = self.root / "new.bin"
+        image.write_bytes(b"real-image-bytes")
+        parser = mock.Mock()
+        parser.from_file.return_value = types.SimpleNamespace(size=(100, 50))
+        pptx_module = types.ModuleType("pptx")
+        parts_module = types.ModuleType("pptx.parts")
+        image_module = types.ModuleType("pptx.parts.image")
+        image_module.Image = parser
+        with mock.patch.dict(sys.modules, {
+            "pptx": pptx_module, "pptx.parts": parts_module, "pptx.parts.image": image_module,
+        }):
+            resolved = deckedit._replacement_image("new.bin", self.root)
+            self.assertEqual((resolved["native_width"], resolved["native_height"]), (100, 50))
+            self.assertEqual(resolved["sha256"], hashlib.sha256(image.read_bytes()).hexdigest())
+            parser.from_file.side_effect = ValueError("bad image")
+            with self.assertRaisesRegex(ValueError, "不可读或格式不受支持"):
+                deckedit._replacement_image("new.bin", self.root)
+
     def test_build_cli_ok_false_returns_one_and_preserves_report(self):
         expected = {"ok": False, "deviations": [{"kind": "missing_image"}]}
 
@@ -572,6 +711,20 @@ class DeckEditTests(unittest.TestCase):
                     "--draft", str(self.root / "draft.json"), "--output", str(self.root / "result.json"),
                 ])
         self.assertEqual(code, 0)
+
+    def test_finalize_input_failure_preserves_previous_success_bytes(self):
+        output = self.root / "result.json"
+        previous = b'{"case_id":"C","status":"success"}\n'
+        output.write_bytes(previous)
+        write_json(self.root / "case.json", {
+            "case_id": "C", "output_contract": {"artifacts": ["pptx"]}
+        })
+        (self.root / "draft.json").write_text("{broken", encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError):
+            deckedit.finalize_result(
+                self.root / "case.json", self.root / "draft.json", output
+            )
+        self.assertEqual(output.read_bytes(), previous)
 
     def test_finalize_turns_corrupt_pptx_into_partial(self):
         deck = self.root / "bad.pptx"

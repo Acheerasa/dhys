@@ -54,11 +54,8 @@ t 临界值优先 `scipy.stats.t.ppf`；无 SciPy 用正则化不完全 beta 的
 - 保存实际执行源码、原始数据快照、 plotted complete-case JSON、调用参数和图注。
 - 从 PNG IHDR/pHYs 实测 `dims/width_px/height_px/dpi`，并记录 bytes/SHA256；PIL 可用时再 verify。PDF 检查 `%PDF-` 和 EOF。
 - 图注写变量、分组、源行数、实际 n、已知单位；未画误差线/显著性就明确未画。单位未知不猜。
-- finalize 重读所有声明图，路径/格式/dims/DPI 任一不一致即 partial。
-- 同一 case 需要多图时，第二次起显式传 `--append` 并使用不同输出 basename；不传时保持覆盖草稿的默认行为。
-- 追加前校验已有成功草稿的 case_id（同值且同 JSON 类型）和全部计划产物路径。case 冲突或路径重复均非零失败，旧草稿不被改写，不能静默去重。
-- 每次追加仍真实生成 PNG/PDF、执行源码、原始快照、complete-case 数据、调用参数和图注。`chart_runs` 以图名和序号保留每次选型、编码、标注、图注、数据摘要与可读性；顶层常用字段继续可用，figures/evidence 累积全部实际产物。
-- 多图顶层图注按 PNG 图名分段。灰度可读性按“任一失败即整体不得 pass”聚合；每个碰撞图均实际补充冗余编码时才可写 `redundant_encoding_applied`。finalize 校验所有累积图件，不把合法多图当成错误。
+- finalize 重读所有声明图，路径/格式/dims/DPI 任一不一致即 partial；evidence/快照等已声明的 SHA256/bytes 也会复核。
+- 默认用 `execute` 一次完成单图与 finalize，避免忘记最终校验；分步使用时 `chart` 只写草稿，`finalize` 最后写 result.json。
 
 ## 6. 常见失败
 
@@ -72,4 +69,3 @@ t 临界值优先 `scipy.stats.t.ppf`；无 SciPy 用正则化不完全 beta 的
 8. 灰度失败同时 overall pass，或声称加 marker/linestyle 但图中没有。
 9. 相关矩阵混用 pairwise 与共同 complete-case 而不标 n。
 10. 缺代码、数据快照、图注，无法从图回溯到源数据。
-11. 多图反复覆盖同一草稿，只保留最后一张；或追加时混 case、复用路径、静默去重，以及任一图灰度失败却把聚合 overall 写成 pass。

@@ -529,21 +529,35 @@ def posthoc_tests(groups, names, method="holm", level=0.95, main_test="one-way A
                     statistic, p_value = float(statistic), float(p_value)
                     if not math.isfinite(statistic) or not math.isfinite(p_value):
                         raise ValueError("non-finite Mann-Whitney result")
-                    item.update({"statistic": statistic, "df": None, "p": p_value})
+                    effect = 2.0 * statistic / (len(first) * len(second)) - 1.0
+                    item.update({"statistic": statistic, "df": None, "p": p_value,
+                                 "effect_size": {
+                                     "type": "rank-biserial correlation", "value": effect,
+                                     "ci": None, "ci_method": None,
+                                     "ci_note": "confidence interval not implemented for rank-biserial correlation",
+                                     "method": "2 * SciPy U1 / (n1 * n2) - 1; positive means first > second"}})
                 except Exception as exc:
                     item.update({"status": "unavailable", "statistic": None, "df": None,
-                                 "p": None, "reason": "Mann-Whitney failed: " + str(exc)})
+                                 "p": None, "reason": "Mann-Whitney failed: " + str(exc),
+                                 "effect_size": {"type": None, "value": None, "ci": None,
+                                                 "reason": "pairwise Mann-Whitney U is unavailable"}})
             else:
                 item = {"group1": names[i], "group2": names[j], "test": "Welch's t",
                         "n": [len(first), len(second)], "status": "success"}
                 comparison = _two_sample_t(first, second, equal_variance=False)
                 if comparison["status"] != "success":
                     item.update({"status": "unavailable", "statistic": None, "df": None,
-                                 "p": None, "reason": comparison.get("reason")})
+                                 "p": None, "reason": comparison.get("reason"),
+                                 "effect_size": {"type": None, "value": None, "ci": None,
+                                                 "reason": "pairwise Welch t is unavailable"}})
                 else:
+                    effect = hedges_g(first, second)
                     item.update({"mean_difference": mean(first) - mean(second),
                                  "statistic": comparison["statistic"], "df": comparison["df"],
-                                 "p": comparison["p"]})
+                                 "p": comparison["p"],
+                                 "effect_size": {"type": "Hedges' g", "value": effect,
+                                                 "ci": effect_ci(first, second, effect),
+                                                 "ci_method": f"normal approximation, {level:.0%}" if effect is not None else None}})
             pairwise.append(item)
     _adjust_pairwise(pairwise, method)
     pairwise_name = "Mann-Whitney U" if main_name == "Kruskal-Wallis" else "Welch t"

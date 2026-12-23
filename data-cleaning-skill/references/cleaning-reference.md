@@ -20,7 +20,7 @@
 
 ## 2. 常见缺失哨兵值
 
-通用文本缺失：`空串 / 纯空格 / NA / N/A / NaN / null / None / nil / - / . / n.d. / nd / nq`。`-999 / -9999 / 9999` 不是全局缺失值，只有字段字典的 `missing_sentinels` 明确列出时才按缺失处理。`<LOD / 未检出 / 低于检出限` 为 censored；`未检测 / 未报告` 为 not_measured。
+缺省普通缺失只有 `空串 / 纯空格 / JSON null`。`NA / N/A / NaN / null / None / nil / - / . / n.d. / nd / nq` 都可能是真实文本，`-999 / -9999 / 9999` 也不是全局缺失值；所有非空白缺失哨兵只有在该字段字典的 `missing_sentinels` 明确列出时才按缺失处理。`<LOD / <数值边界 / 未检出 / 低于检出限` 为 censored；`未检测 / 未报告` 为 not_measured。
 
 处置原则：**先分类、后标注、不插补**。
 
@@ -63,9 +63,9 @@
 
 ## 5. 质量报告字段级清单（数字必须与结果表一致）
 
-每个字段至少报告：缺失数、缺失率、censored 数、异常数（物理/分布）、重复组、转换条数、处理动作、影响行号；并给 `raw/cleaned/dropped/merged` 总账，满足 `raw = cleaned + dropped + merged`。无原始表或日志可算的项写 `unreported`。
+每个字段至少报告：缺失数、缺失率、censored 数、异常数（`run/execute` 仅按显式 `value_range`）、重复组、转换条数、处理动作、影响行号；并给 `raw/cleaned/dropped/merged` 总账，满足 `raw = cleaned + dropped + merged`。字段转换数只计清洗表中仍保留的源行，完整转换日志保留全部被处理源行。`cell_audit` 逐单元格保留原值、清洗值、状态、原/源/目标单位、解析或转换错误和异常标记。无原始表或日志可算的项写 `unreported`。
 
 ## 6. 去重与最终写入门
 
-- 所有键列必须存在；任一键缺失的记录不自动合并。未显式给 `keep=first/last/most_complete` 时只报告重复组，保留规则不能靠默认猜测。
-- 普通诊断命令只写 `/app/work` 中间产物；最终命令固定为 `python scripts/clean.py finalize --case /input/case.json --draft /app/work/result_draft.json --output /app/output/result.json`。草稿必须显式提供合法 `status`（`success`/`partial`/`unable_to_judge`/`refused`）；缺失或非法时为 `partial` 并写具体 `status_reason`，不能默认 `success`。缺必填字段、核心结果空值或必需产物时也为 `partial`，未知契约记 `unmapped`。`uncertainty`/`unreported`/`conflicts`/`change_log`/`warnings`/`limitations` 等诊断字段允许用 `[]` 或 `{}` 表示无发现，其他核心结果字段不得为 `null`、空串、空数组或空对象。
+- 所有键列必须存在；任一键空白或命中显式缺失哨兵的记录不自动合并。键比较缺省精确匹配，只有显式 `normalize=true` 才做空格/大小写/全半角归一；未显式给 `keep=first/last/most_complete` 时只报告重复组。跨表、近似归一和保留规则均不能靠默认猜测。
+- 普通诊断命令只写 `/app/work` 中间产物；最终命令固定为 `python scripts/clean.py finalize --case /input/case.json --draft /app/work/result_draft.json --output /app/output/result.json`。显式 JSON 工作单也可用 `python scripts/clean.py execute --workorder /app/work/executable_workorder.json` 串起 run、草稿和同一 finalize 门，详见 `examples/README.md`。草稿必须显式提供合法 `status`（`success`/`partial`/`unable_to_judge`/`refused`）；缺失或非法时为 `partial` 并写具体 `status_reason`，不能默认 `success`。缺必填字段、核心结果空值或必需产物时也为 `partial`，未知契约记 `unmapped`。`uncertainty`/`unreported`/`conflicts`/`change_log`/`warnings`/`limitations` 等诊断字段允许用 `[]` 或 `{}` 表示无发现，其他核心结果字段不得为 `null`、空串、空数组或空对象。

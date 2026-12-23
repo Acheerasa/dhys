@@ -11,13 +11,13 @@
 **Skill：`scientific-data-cleaner`**
 
 - 输入：`/input/case.json`、`/input/task.md`、真实数据表、数据字典和清洗工作单；先读规则，再处理原表副本。
-- 处理：区分真值 0、普通缺失、未检测和低于检出限；数值哨兵仅按字段规则识别；物理边界优先于分布异常诊断；缺主键记录不自动合并；无显式保留规则时只报告重复。
-- 执行：`scripts/clean.py` 提供 `infer/report/outliers/dedup/fix-encoding`，并新增 `run` 端到端执行明确规则，输出 `cleaned_data.csv`、字段级质量报告、转换日志与行数对账。
-- 收束：诊断命令不覆盖最终结果；只有 `finalize --case /input/case.json --draft /app/work/result_draft.json --output /app/output/result.json` 写最终文件，并核验 `case_id`、显式状态、可识别契约和必需产物。
+- 处理：区分真值 0、普通缺失、未检测和低于检出限；缺省仅空白为普通缺失，所有非空白哨兵仅按字段规则识别；显式 `value_range` 只做物理异常标注；缺主键记录不自动合并；无显式保留规则时只报告重复，无显式 `normalize` 时不做近似键归一。
+- 执行：`scripts/clean.py` 提供 `infer/report/outliers/dedup/fix-encoding/run`，按明确规则输出 `cleaned_data.csv`、字段级质量报告、完整日志、逐单元格 `cell_audit` 与行数对账；字段转换数只计清洗表保留行，避免与结果表口径不一致。
+- 一键收束：`execute --workorder <显式JSON>` 串起 run、草稿和 `finalize`，不解析或猜自然语言规则；最小输入和示意输出见 `examples/README.md`。诊断命令不覆盖最终结果；只有 `finalize`（含 `execute` 内部调用）写最终文件，并核验 `case_id`、显式状态、可识别契约和必需产物。
 - 边界：不负责统计建模和总体推断；无字典依据时不猜单位、不擅自去重或剔除异常。
 
 ## 好效果
 
-本地以临时 CSV 和明确规则实际执行清洗、去重、单位换算、报告对账及最终落盘，并验证诊断命令不会覆盖已有 `result.json`。回归测试共 12 项，全部通过；覆盖数值哨兵、`<LOD`/未检测、百分比与单位原尺度、缺键去重、行数总账、缺产物和缺状态等情形。
+本地以临时 CSV 和明确规则实际执行清洗、去重、单位换算、显式物理 QC、报告对账及最终落盘，并用 `examples/` 的显式 JSON 工作单完成 `execute → result.json` 端到端测试。回归测试共 18 项，全部通过；覆盖非空白哨兵防误判、带单位千分位、M/mM 换算、`<LOD`/未检测、精确/显式归一去重、缺键去重、保留行转换计数、文本列解析口径、行数总账、逐单元格审计、缺产物和缺状态等情形。
 
-本说明只记录本地验证，不代表平台固定案例成绩。
+本说明只记录本地确定性测试，不访问组织方隐藏案例、故障来源或白板，不能据此推断平台分数，也不代表相对基础 Agent 的实测增益。

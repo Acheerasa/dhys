@@ -448,7 +448,8 @@ def make_figure(data, fields, png_path, pdf_path, outcome=None, group=None):
         ax.set_xlabel(group); ax.set_ylabel(outcome); ax.tick_params(axis="x", rotation=35)
         ax.set_title("Observed outcome by independent group")
         spec = {"type": "boxplot", "x": group, "y": outcome,
-                "complete_case_n": len(pairs), "category_n": dict(zip(map(str, categories), map(len, series)))}
+                "complete_case_n": len(pairs), "category_n": dict(zip(map(str, categories), map(len, series))),
+                "groups": [{"name": category, "n": len(values)} for category, values in zip(categories, series)]}
         caption = f"Figure 1. Boxplots of {outcome} by {group}; joint complete cases n={len(pairs)}. Boxes show observed quartiles; no significance annotations are drawn."
         n_plotted = len(pairs)
     elif len(numeric) >= 2:
@@ -523,6 +524,38 @@ def make_figure(data, fields, png_path, pdf_path, outcome=None, group=None):
     return [png_info, pdf_info], spec, caption, n_plotted
 
 
+def _figure_alignment_errors(spec, stats, outcome=None, group=None):
+    """Check that an explicit comparison and its figure use identical rows/groups."""
+    errors = []
+    inference = stats.get("inference") if isinstance(stats, dict) else None
+    if outcome is None and group is None:
+        if inference is not None:
+            errors.append("figure request has no outcome/group but statistics contain inference")
+        return errors
+    if outcome is None or group is None or not isinstance(inference, dict):
+        errors.append("explicit figure request requires paired outcome/group and statistics.inference")
+        return errors
+    if inference.get("outcome") != outcome or inference.get("group") != group:
+        errors.append("figure request and statistics.inference outcome/group differ")
+    if spec.get("type") != "boxplot" or spec.get("x") != group or spec.get("y") != outcome:
+        errors.append("explicit outcome/group figure must be the matching grouped boxplot")
+    expected_n = inference.get("n_complete")
+    if spec.get("n_plotted") != expected_n or spec.get("complete_case_n") != expected_n:
+        errors.append("figure n_plotted/complete_case_n does not match inference.n_complete")
+    descriptions = inference.get("group_descriptives")
+    if not isinstance(descriptions, list):
+        errors.append("inference.group_descriptives must be a list for figure alignment")
+        return errors
+    expected_groups = [{"name": item.get("name"), "n": item.get("n")}
+                       for item in descriptions if isinstance(item, dict)]
+    if len(expected_groups) != len(descriptions) or spec.get("groups") != expected_groups:
+        errors.append("figure group order/n does not match inference group_descriptives")
+    counts = [item["n"] for item in expected_groups]
+    if not all(isinstance(n, int) and not isinstance(n, bool) for n in counts) or sum(counts) != expected_n:
+        errors.append("inference group n values do not sum to n_complete")
+    return errors
+
+
 def _load_json(path):
     with Path(path).open("r", encoding="utf-8") as handle:
         return json.load(handle)
@@ -564,6 +597,7 @@ def execute_pipeline(args, resume=False):
     manifest = _load_json(manifest_path) if resume and manifest_path.is_file() else {"stages": []}
     manifest.update({"case_id": case["case_id"], "pipeline": STAGES, "pipeline_status": "running",
                      "capability": "CSV/TSV/JSON/SQLite descriptive statistics; optional explicit independent-group inference; one real figure"})
+    _json_dump(manifest_path, manifest)
     source_path = Path(__file__).resolve(); stats_source_path = Path(stats_core.__file__).resolve()
     records = {}
 
@@ -676,9 +710,13 @@ def execute_pipeline(args, resume=False):
 
     def visualize_stage():
         data = _load_json(clean_path); fields = _load_json(field_map_path)
+        stats = _load_json(stats_path)
         figures, spec, caption, n_plotted = make_figure(data, fields, png_path, pdf_path, outcome, group)
         shutil.copyfile(source_path, plot_code); shutil.copyfile(stats_source_path, plot_stats_code)
         spec.update({"caption": caption, "n_plotted": n_plotted, "figures": figures})
+        alignment_errors = _figure_alignment_errors(spec, stats, outcome, group)
+        if alignment_errors:
+            raise PipelineError("; ".join(alignment_errors))
         _json_dump(figure_spec_path, spec)
         caption_path.write_text(caption + "\n", encoding="utf-8")
         command = [sys.executable, str(plot_code.resolve()), "run", "--case", str(case_path.resolve()),
@@ -693,7 +731,9 @@ def execute_pipeline(args, resume=False):
         return [_artifact(png_path), _artifact(pdf_path), _artifact(plot_code), _artifact(plot_stats_code),
                 _artifact(figure_spec_path, n_plotted), _artifact(caption_path), _artifact(invocation_path)]
 
-    stage("visualize", [(clean_path, None), (stats_path, None),
+    stage("visualize", [(clean_path, None), (field_map_path, None), (stats_path, None),
+                        (case_path, None, {"output_dir": str(output.resolve())}),
+                        (data_path, None, input_options),
                         (source_path, None, analysis_options), (stats_source_path, None)], visualize_stage)
     report_path = output / "report.md"
 
@@ -767,9 +807,15 @@ def execute_pipeline(args, resume=False):
                 if posthoc.get("reason"):
                     lines.append(posthoc["reason"])
                 if posthoc.get("results"):
-                    lines += ["| Group 1 | Group 2 | Mean difference | Raw p | Adjusted p | CI |", "|---|---|---:|---:|---:|---:|"]
+                    lines += ["| Group 1 | Group 2 | Mean difference | Effect size | Raw p | Adjusted p | Mean-difference CI |", "|---|---|---:|---|---:|---:|---:|"]
                     for item in posthoc["results"]:
-                        lines.append(f"| {item['group1']} | {item['group2']} | {fmt(item.get('mean_difference'))} | {fmt(item.get('p'))} | {fmt(item.get('adjusted_p'))} | {fmt(item.get('ci'))} |")
+                        item_effect = item.get("effect_size") or {}
+                        effect_text = (f"{fmt(item_effect.get('type'))}={fmt(item_effect.get('value'))}"
+                                       if item_effect else "n/a")
+                        lines.append(f"| {item['group1']} | {item['group2']} | {fmt(item.get('mean_difference'))} | {effect_text} | {fmt(item.get('p'))} | {fmt(item.get('adjusted_p'))} | {fmt(item.get('ci'))} |")
+                    if any((item.get("effect_size") or {}).get("type") == "rank-biserial correlation"
+                           for item in posthoc["results"]):
+                        lines += ["", "Pairwise Mann-Whitney effect is rank-biserial correlation `2*U1/(n1*n2)-1` (positive means group 1 > group 2); its CI is not implemented and remains null. Mean difference is descriptive, not the Mann-Whitney estimand."]
         lines += ["", "## Figure", "", "![Analysis figure](analysis_figure.png)", "", spec["caption"], "",
                   "Files: [PDF](analysis_figure.pdf), [plot code](analysis_figure.py), [statistics core](stats_core.py).", "",
                   "## Limitations", "", "The runner supports CSV/TSV/JSON and one SQLite table or one read-only SELECT/WITH extraction, descriptive statistics, pairwise-complete Pearson correlations, explicit independent-group comparisons, and one figure. It does not implement automatic multi-table joins, domain-specific cleaning, paired/repeated-measures tests, or causal inference.", ""]
@@ -778,8 +824,9 @@ def execute_pipeline(args, resume=False):
             raise PipelineError("generated report contains residual placeholders")
         return [_artifact(report_path, data["meta"]["n_rows"])]
 
-    stage("report", [(stats_path, None), (figure_spec_path, None), (png_path, None), (pdf_path, None),
+    stage("report", [(clean_path, None), (stats_path, None), (figure_spec_path, None), (png_path, None), (pdf_path, None),
                      (cleaning_path, None), (field_map_path, None),
+                     (case_path, None, {"output_dir": str(output.resolve())}),
                      (source_path, None, analysis_options), (stats_source_path, None)], report_stage)
     manifest["pipeline_status"] = "success"
     _json_dump(manifest_path, manifest)
@@ -802,6 +849,7 @@ def execute_pipeline(args, resume=False):
         "field_map": _load_json(field_map_path)["field_map"], "cleaning": _load_json(cleaning_path),
         "statistics": stats, "figures": spec["figures"],
         "report": {"path": str(report_path.resolve()), "numbers_from": str(stats_path.resolve())},
+        "figure_spec": {"path": str(figure_spec_path.resolve())},
         "checkpoints": checkpoint_summaries,
         "manifest": {"path": str(manifest_path.resolve())},
         "caption": spec["caption"],
@@ -959,6 +1007,124 @@ def _validate_figures(figures, output_path, draft_path):
     return errors, checks
 
 
+def _validate_success_evidence(result, output_path, draft_path):
+    """Re-read the immutable stage chain and bind the draft to its exact artifacts."""
+    errors = []
+    summaries = result.get("checkpoints")
+    if not isinstance(summaries, list):
+        return ["checkpoints must be a list for successful finalization"]
+    by_stage = {}
+    for summary in summaries:
+        if not isinstance(summary, dict) or summary.get("stage") not in STAGES:
+            errors.append("checkpoint summary has an unknown or missing stage")
+            continue
+        stage_name = summary["stage"]
+        if stage_name in by_stage:
+            errors.append(f"duplicate checkpoint summary: {stage_name}")
+        else:
+            by_stage[stage_name] = summary
+    records = {}
+    for stage_name in STAGES:
+        summary = by_stage.get(stage_name)
+        if summary is None:
+            errors.append(f"missing checkpoint summary: {stage_name}")
+            continue
+        try:
+            checkpoint_path = _resolve_artifact(summary.get("checkpoint", ""), output_path, draft_path)
+            record = _load_json(checkpoint_path)
+            if not isinstance(record, dict):
+                raise PipelineError("checkpoint must be an object")
+            records[stage_name] = record
+            if record.get("stage") != stage_name or record.get("status") != "complete" or summary.get("status") != "complete":
+                errors.append(f"checkpoint is not complete: {stage_name}")
+            for kind in ("inputs", "outputs"):
+                items = record.get(kind)
+                if not isinstance(items, list) or not items:
+                    errors.append(f"{stage_name} checkpoint has no {kind}")
+                    continue
+                for item in items:
+                    actual = _artifact(item["path"], item.get("n_rows"))
+                    for key in ("sha256", "bytes"):
+                        if item.get(key) != actual[key]:
+                            errors.append(f"{stage_name} {kind} {key} mismatch: {item['path']}")
+        except Exception as exc:
+            errors.append(f"cannot verify {stage_name} checkpoint chain: {exc}")
+
+    request = result.get("analysis_request") or {}
+    for stage_name in ("stats", "visualize", "report"):
+        record = records.get(stage_name, {})
+        option_items = [item for item in record.get("inputs", []) if isinstance(item, dict)
+                        and isinstance(item.get("options"), dict) and "outcome" in item["options"]]
+        if len(option_items) != 1 or option_items[0].get("options") != request:
+            errors.append(f"{stage_name} analysis options do not match result.analysis_request")
+
+    def declared_output(stage_name, filename):
+        matches = [Path(item["path"]).resolve() for item in records.get(stage_name, {}).get("outputs", [])
+                   if isinstance(item, dict) and Path(item.get("path", "")).name == filename]
+        if len(matches) != 1:
+            errors.append(f"{stage_name} checkpoint must declare exactly one {filename}")
+            return None
+        return matches[0]
+
+    stats_path = declared_output("stats", "stats.json")
+    report_path = declared_output("report", "report.md")
+    figure_spec_path = declared_output("visualize", "figure_spec.json")
+    png_path = declared_output("visualize", "analysis_figure.png")
+    pdf_path = declared_output("visualize", "analysis_figure.pdf")
+    report = result.get("report") if isinstance(result.get("report"), dict) else {}
+    if stats_path is not None:
+        if _resolve_artifact(report.get("numbers_from", ""), output_path, draft_path).resolve() != stats_path:
+            errors.append("report.numbers_from is not the stats-stage stats.json")
+        else:
+            try:
+                if _load_json(stats_path) != result.get("statistics"):
+                    errors.append("result.statistics differs from report.numbers_from stats.json")
+            except Exception as exc:
+                errors.append(f"cannot compare result.statistics with stats.json: {exc}")
+    if report_path is not None and _resolve_artifact(report.get("path", ""), output_path, draft_path).resolve() != report_path:
+        errors.append("result.report.path is not the report-stage report.md")
+
+    spec = None
+    figure_spec = result.get("figure_spec") if isinstance(result.get("figure_spec"), dict) else {}
+    if figure_spec_path is not None:
+        if _resolve_artifact(figure_spec.get("path", ""), output_path, draft_path).resolve() != figure_spec_path:
+            errors.append("result.figure_spec.path is not the visualize-stage figure_spec.json")
+        else:
+            try:
+                spec = _load_json(figure_spec_path)
+            except Exception as exc:
+                errors.append(f"cannot read figure_spec.json: {exc}")
+    if spec is not None:
+        if spec.get("figures") != result.get("figures"):
+            errors.append("result.figures differs from figure_spec.json")
+        if spec.get("caption") != result.get("caption"):
+            errors.append("result.caption differs from figure_spec.json")
+        errors.extend(_figure_alignment_errors(spec, result.get("statistics") or {},
+                                               request.get("outcome"), request.get("group")))
+    expected_figures = {path for path in (png_path, pdf_path) if path is not None}
+    actual_figures = set()
+    figures = result.get("figures")
+    for entry in figures if isinstance(figures, list) else []:
+        if isinstance(entry, dict):
+            actual_figures.add(_resolve_artifact(entry.get("path", ""), output_path, draft_path).resolve())
+    if expected_figures != actual_figures:
+        errors.append("result.figures are not exactly the visualize-stage PNG and PDF")
+
+    try:
+        manifest_reference = (result.get("manifest") or {}).get("path", "")
+        manifest_path = _resolve_artifact(manifest_reference, output_path, draft_path)
+        manifest = _load_json(manifest_path)
+        if manifest.get("pipeline_status") != "success" or manifest.get("pipeline") != STAGES:
+            errors.append("manifest is not a successful five-stage manifest")
+        manifest_records = {item.get("stage"): item for item in manifest.get("stages", []) if isinstance(item, dict)}
+        for stage_name, record in records.items():
+            if manifest_records.get(stage_name) != record:
+                errors.append(f"manifest stage differs from checkpoint: {stage_name}")
+    except Exception as exc:
+        errors.append(f"cannot verify manifest: {exc}")
+    return errors
+
+
 def finalize(case_path, draft_path, output_path):
     errors, warnings = [], []
     try:
@@ -1041,10 +1207,29 @@ def finalize(case_path, draft_path, output_path):
                     errors.append("explicit inference is incomplete; missing: " + ", ".join(missing))
                 if inference.get("design") != "independent":
                     errors.append("only independent-group inference may be finalized by this runner")
+                if inference.get("status") not in {"success", "unavailable"}:
+                    errors.append("inference.status must be success or unavailable")
                 if inference.get("status") == "unavailable" and not str(inference.get("reason", "")).strip():
                     errors.append("unavailable inference requires an explicit reason")
-                if inference.get("status") == "success" and inference.get("p") is None:
-                    errors.append("successful inference requires a p-value")
+                if inference.get("status") == "unavailable" and inference.get("p") is not None:
+                    errors.append("unavailable inference must not contain a p-value")
+                if inference.get("status") == "success":
+                    p_value = inference.get("p")
+                    if p_value is None:
+                        errors.append("successful inference requires a p-value")
+                    elif isinstance(p_value, bool) or not isinstance(p_value, (int, float)) or not math.isfinite(p_value) or not 0 <= p_value <= 1:
+                        errors.append("successful inference p-value must be finite and within [0,1]")
+                if not isinstance(inference.get("effect_size"), dict):
+                    errors.append("inference.effect_size must be an object")
+                posthoc_result = inference.get("posthoc")
+                if isinstance(posthoc_result, dict):
+                    for item in posthoc_result.get("results", []):
+                        if not isinstance(item, dict):
+                            errors.append("posthoc results must be objects")
+                            continue
+                        if (posthoc_result.get("status") == "unavailable" or item.get("status") == "unavailable") and (
+                                item.get("p") is not None or item.get("adjusted_p") is not None):
+                            errors.append("unavailable posthoc comparison must not contain raw or adjusted p-values")
                 descriptions = inference.get("group_descriptives", [])
                 if not isinstance(descriptions, list) or len(descriptions) < 2:
                     errors.append("explicit inference requires at least two group descriptions")
@@ -1055,6 +1240,20 @@ def finalize(case_path, draft_path, output_path):
                             break
                 if inference.get("n_input") != inference.get("n_complete", 0) + inference.get("n_excluded", 0):
                     errors.append("inference joint complete-case counts do not reconcile")
+                excluded_rows = inference.get("excluded_rows")
+                if not isinstance(excluded_rows, list):
+                    errors.append("inference.excluded_rows must be a list")
+                elif inference.get("n_excluded") != len(excluded_rows):
+                    errors.append("inference n_excluded does not match excluded_rows")
+                if isinstance(descriptions, list) and descriptions:
+                    group_counts = [item.get("n") for item in descriptions if isinstance(item, dict)]
+                    if not all(isinstance(n, int) and not isinstance(n, bool) for n in group_counts):
+                        errors.append("inference group n values must be integers")
+                    elif sum(group_counts) != inference.get("n_complete"):
+                        errors.append("inference group n values do not sum to n_complete")
+                    if [item.get("name") for item in descriptions if isinstance(item, dict)] != inference.get("group_names"):
+                        errors.append("inference group_descriptives order differs from group_names")
+        errors.extend(_validate_success_evidence(result, output_path, draft_path))
     if errors:
         result["status"] = "partial"
         previous = str(result.get("status_reason", "")).strip()
@@ -1078,8 +1277,10 @@ def main(argv=None):
     _utf8_stdio()
     ap = argparse.ArgumentParser(description="multistep-data-analysis orchestration helper")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "resume"):
-        runner = sub.add_parser(name, help=f"{name} the five-stage CSV/TSV/JSON/SQLite pipeline; does not write result.json")
+    for name in ("run", "resume", "execute"):
+        help_text = ("run all five stages and finalize result.json in one command" if name == "execute"
+                     else f"{name} the five-stage CSV/TSV/JSON/SQLite pipeline; does not write result.json")
+        runner = sub.add_parser(name, help=help_text)
         runner.add_argument("--case", required=True); runner.add_argument("--data", required=True)
         runner.add_argument("--work", required=True); runner.add_argument("--output", required=True)
         runner.add_argument("--table", help="SQLite user table; automatic only when exactly one exists")
@@ -1107,10 +1308,14 @@ def main(argv=None):
             path = Path(out); path.parent.mkdir(parents=True, exist_ok=True); path.write_text(text + "\n", encoding="utf-8")
 
     try:
-        if args.cmd in {"run", "resume"}:
+        if args.cmd in {"run", "resume", "execute"}:
+            draft_path = Path(args.work) / "result_draft.json"
             try:
-                result = execute_pipeline(args, resume=args.cmd == "resume")
-                emit(result); return 0
+                pipeline_result = execute_pipeline(args, resume=args.cmd == "resume")
+                if args.cmd != "execute":
+                    emit(pipeline_result); return 0
+                result = finalize(args.case, draft_path, Path(args.output) / "result.json")
+                emit(result); return 0 if result["status"] == "success" else 1
             except Exception as exc:
                 failure = {"case_id": None, "status": "partial", "status_reason": f"pipeline {args.cmd} failed: {exc}",
                            "pipeline": STAGES, "figures": [], "checkpoints": []}
@@ -1123,10 +1328,22 @@ def main(argv=None):
                     for name in STAGES:
                         path = checkpoint_dir / f"{name}.json"
                         if path.is_file():
-                            record = _load_json(path)
-                            failure["checkpoints"].append({"stage": name, "status": record.get("status"), "checkpoint": str(path.resolve())})
-                _json_dump(Path(args.work) / "result_draft.json", failure)
-                emit(failure); return 1
+                            try:
+                                record = _load_json(path)
+                                failure["checkpoints"].append({"stage": name, "status": record.get("status"), "checkpoint": str(path.resolve())})
+                            except Exception as checkpoint_exc:
+                                failure["status_reason"] += f"; unreadable checkpoint {name}: {checkpoint_exc}"
+                _json_dump(draft_path, failure)
+                if args.cmd == "execute":
+                    try:
+                        result = finalize(args.case, draft_path, Path(args.output) / "result.json")
+                        emit(result)
+                    except Exception as finalize_exc:
+                        failure["status_reason"] += f"; execute finalization failed: {finalize_exc}"
+                        emit(failure)
+                else:
+                    emit(failure)
+                return 1
         if args.cmd == "read-data":
             if args.file.lower().endswith(".json"):
                 result = _read_json_data(args.file)

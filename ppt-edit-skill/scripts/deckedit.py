@@ -27,6 +27,7 @@ import sys
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 
 class PptxDependencyError(RuntimeError):
@@ -1364,6 +1365,18 @@ def _xml(data):
     return ET.fromstring(data)
 
 
+def _stdlib_notes_texts(notes_root, ns):
+    """只取 notes 正文/普通文本，排除 sldNum、sldImg、页眉页脚等占位符。"""
+    texts = []
+    for shape in notes_root.findall(".//p:sp", ns):
+        placeholder = shape.find("p:nvSpPr/p:nvPr/p:ph", ns)
+        kind = placeholder.attrib.get("type", "body") if placeholder is not None else None
+        if kind not in (None, "body"):
+            continue
+        texts.extend(node.text or "" for node in shape.findall(".//a:t", ns))
+    return texts
+
+
 def _zip_slide_report(archive):
     """从真实 PPTX ZIP 重新解析页面顺序、文本与 notes，不依赖大纲。"""
     names = set(archive.namelist())
@@ -1405,9 +1418,10 @@ def _zip_slide_report(archive):
                     notes_part = posixpath.normpath(
                         posixpath.join(posixpath.dirname(part), rel.attrib["Target"])
                     )
-                    if notes_part in names:
-                        notes_root = _xml(archive.read(notes_part))
-                        notes_texts = [node.text or "" for node in notes_root.findall(".//a:t", ns)]
+                    if notes_part not in names:
+                        raise ValueError(f"页面 {index} 的 notesSlide 部件不存在：{notes_part}")
+                    notes_root = _xml(archive.read(notes_part))
+                    notes_texts = _stdlib_notes_texts(notes_root, ns)
         slides.append(
             {
                 "index": index,
@@ -1508,21 +1522,61 @@ def _pdf_report(path):
     }
 
 
+def _png_file_report(path):
+    """完整走过 PNG chunk 边界并核对 CRC；24 字节头不能冒充可渲染图片。"""
+    item = {"path": str(path.resolve()), "exists": path.is_file(), "valid": False}
+    if not path.is_file():
+        item["error"] = "文件不存在"
+        return item
+    try:
+        file_size = path.stat().st_size
+        with open(path, "rb") as fh:
+            if fh.read(8) != b"\x89PNG\r\n\x1a\n":
+                raise ValueError("PNG 签名无效")
+            index = 0
+            seen_idat = False
+            seen_iend = False
+            while True:
+                length_bytes = fh.read(4)
+                if len(length_bytes) != 4:
+                    raise ValueError("PNG 截断：缺 chunk 长度或 IEND")
+                length = struct.unpack(">I", length_bytes)[0]
+                kind = fh.read(4)
+                if len(kind) != 4 or length > file_size:
+                    raise ValueError("PNG chunk 头或长度无效")
+                payload = fh.read(length)
+                crc_bytes = fh.read(4)
+                if len(payload) != length or len(crc_bytes) != 4:
+                    raise ValueError(f"PNG chunk {kind!r} 截断")
+                expected_crc = struct.unpack(">I", crc_bytes)[0]
+                actual_crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+                if actual_crc != expected_crc:
+                    raise ValueError(f"PNG chunk {kind!r} CRC 失败")
+                if index == 0:
+                    if kind != b"IHDR" or length != 13:
+                        raise ValueError("PNG 首 chunk 必须是 13 字节 IHDR")
+                    width, height = struct.unpack(">II", payload[:8])
+                    if width <= 0 or height <= 0:
+                        raise ValueError("PNG 像素尺寸无效")
+                    item.update(width=width, height=height)
+                if kind == b"IDAT":
+                    seen_idat = True
+                if kind == b"IEND":
+                    if length != 0 or not seen_idat:
+                        raise ValueError("PNG IEND 无效或缺少 IDAT")
+                    seen_iend = True
+                    if fh.read(1):
+                        raise ValueError("PNG IEND 后有多余数据")
+                    break
+                index += 1
+        item["valid"] = seen_iend and item.get("width", 0) > 0 and item.get("height", 0) > 0
+    except (OSError, struct.error, ValueError) as exc:
+        item["error"] = str(exc)
+    return item
+
+
 def _png_report(paths):
-    files = []
-    for path in paths:
-        path = Path(path)
-        item = {"path": str(path.resolve()), "exists": path.is_file(), "valid": False}
-        if path.is_file():
-            try:
-                with open(path, "rb") as fh:
-                    header = fh.read(24)
-                if header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
-                    width, height = struct.unpack(">II", header[16:24])
-                    item.update(width=width, height=height, valid=width > 0 and height > 0)
-            except (OSError, struct.error):
-                pass
-        files.append(item)
+    files = [_png_file_report(Path(path)) for path in paths]
     return {"count": len(files), "valid_count": sum(item["valid"] for item in files), "files": files}
 
 
@@ -1583,6 +1637,8 @@ def verify_artifacts(
         except Exception as exc:
             issues.append(f"python-pptx 重开失败：{exc}")
     count = report["slide_count"]
+    if report["reopened"] and count < 1:
+        issues.append("PPTX 不含任何页面，不能作为演示稿交付")
     if expected_slides is not None and count != expected_slides:
         issues.append(f"页数不符：期望 {expected_slides}，实际 {count}")
     if max_pages is not None and count > max_pages:
@@ -1605,7 +1661,7 @@ def verify_artifacts(
                 issues.append("PDF 加密，无法可靠核对页数")
             if not pdf_report.get("page_count_ok"):
                 issues.append(f"PDF 无法取得页数：{pdf_report.get('page_count_error') or '解析后端失败'}")
-            elif count and pdf_report["page_count"] != count:
+            elif report["reopened"] and pdf_report["page_count"] != count:
                 issues.append(f"PDF 页数 {pdf_report['page_count']} 与 PPTX 页数 {count} 不符")
     elif require_pdf:
         issues.append("契约要求 PDF，但未提供 PDF 路径")
@@ -1625,8 +1681,8 @@ def verify_artifacts(
         issues.append("契约要求 PNG，但未提供 PNG 文件或目录")
     if paths:
         if png_report["valid_count"] != png_report["count"]:
-            issues.append("存在无效 PNG（签名/IHDR/尺寸检查失败）")
-        if count and png_report["count"] != count:
+            issues.append("存在无效 PNG（签名/chunk 边界/CRC/IHDR/IDAT/IEND 检查失败）")
+        if report["reopened"] and png_report["count"] != count:
             issues.append(f"PNG 数量 {png_report['count']} 与 PPTX 页数 {count} 不符")
     report["png"] = png_report
 
@@ -1641,6 +1697,12 @@ def verify_artifacts(
         and pdf_report.get("page_count") == count
     )
     png_ok = bool(count and paths and png_report["count"] == count and png_report["valid_count"] == count)
+    report["pdf_ok"] = pdf_ok
+    report["png_ok"] = png_ok
+    if require_pdf and not pdf_ok and not any("PDF" in issue for issue in issues):
+        issues.append("契约要求 PDF，但 PDF 结构或页数核验未通过")
+    if require_png and not png_ok and not any("PNG" in issue for issue in issues):
+        issues.append("契约要求 PNG，但 PNG 结构或逐页数量核验未通过")
     report["render_ok"] = bool(
         report["reopened"] and report["deck"].get("zip_test_ok") is True and pdf_ok and png_ok
     )
@@ -1792,6 +1854,55 @@ def _normalize_artifact(name):
     return lowered
 
 
+def _page_evidence_issues(value, slide_count):
+    """证据映射必须逐页覆盖且有来源；文件映射也按真实 JSON 内容检查。"""
+    if _missing(value):
+        return []
+    if isinstance(value, str):
+        path = Path(value)
+        if not path.is_file():
+            return [f"evidence_map 文件不存在：{value}"]
+        try:
+            value = _load_json(path)
+        except Exception as exc:
+            return [f"evidence_map 文件不可解析：{value}: {exc}"]
+    if isinstance(value, dict):
+        value = value.get("evidence_map", value.get("pages", value))
+    if isinstance(value, dict):
+        value = [{"page": page, "source": source} for page, source in value.items()]
+    if not isinstance(value, list):
+        return ["evidence_map 必须是逐页对象数组、页码到来源的对象，或上述内容的 JSON 文件"]
+    issues = []
+    covered = set()
+    for index, item in enumerate(value):
+        if not isinstance(item, dict):
+            issues.append(f"evidence_map[{index}] 必须是对象")
+            continue
+        page = item.get("page")
+        if isinstance(page, bool) or not isinstance(page, (int, str)):
+            page = None
+        elif isinstance(page, str):
+            page = int(page) if re.fullmatch(r"[1-9]\d*", page.strip()) else None
+        if page is None or page < 1:
+            issues.append(f"evidence_map[{index}].page 必须是正整数页码")
+        else:
+            covered.add(page)
+        source = item.get("source", item.get("sources"))
+        source_missing = _missing(source) or not isinstance(source, (str, list, dict))
+        if isinstance(source, str) and not source.strip():
+            source_missing = True
+        if source_missing:
+            issues.append(f"evidence_map[{index}] 缺非空 source/sources")
+    if slide_count:
+        missing = sorted(set(range(1, slide_count + 1)) - covered)
+        extra = sorted(page for page in covered if page > slide_count)
+        if missing:
+            issues.append(f"evidence_map 未覆盖页面：{missing}")
+        if extra:
+            issues.append(f"evidence_map 含超出 PPTX 的页码：{extra}")
+    return issues
+
+
 def finalize_result(case_path, draft_path, output_path):
     case = _load_json(case_path)
     draft = _load_json(draft_path)
@@ -1810,8 +1921,8 @@ def finalize_result(case_path, draft_path, output_path):
         issues.append(str(exc))
         required_fields, raw_artifacts = set(), set()
     artifacts = {_normalize_artifact(name) for name in raw_artifacts}
-    # 本 Skill 的核心交付物始终包括真实 PPTX；契约可再加 PDF/PNG/diff 等。
-    artifacts.add("pptx")
+    # 官方任务的核心交付物始终包括真实 PPTX 和逐页证据；契约可再加 PDF/PNG/diff 等。
+    artifacts.update(("pptx", "evidence_map"))
     required_fields.update(["case_id", "status"])
 
     for field in sorted(required_fields):
@@ -1859,7 +1970,8 @@ def finalize_result(case_path, draft_path, output_path):
         max_pages = None
     require_pdf = "pdf" in artifacts or "export.path" in required_fields
     require_png = "png" in artifacts
-    require_notes = _strict_bool(contract.get("require_notes")) is True
+    # 学术汇报每页都需要讲稿/备注；不能用契约漏写 require_notes 来绕过核心要求。
+    require_notes = True
 
     if deck_value:
         try:
@@ -1893,6 +2005,8 @@ def finalize_result(case_path, draft_path, output_path):
             "issues": ["无 deck 路径，无法重开 PPTX 核验"],
         }
     issues.extend(verification.get("issues", []))
+    evidence_value = next((v for v in _artifact_paths(result, "evidence_map") if not _missing(v)), None)
+    issues.extend(_page_evidence_issues(evidence_value, verification.get("slide_count", 0)))
 
     # 版本/diff/证据映射若声明为文件路径，也必须真实存在。
     for artifact in ("diff", "versions", "evidence_map"):

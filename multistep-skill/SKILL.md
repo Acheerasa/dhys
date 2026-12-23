@@ -1,182 +1,104 @@
 ---
 name: multistep-data-analysis
 description: >-
-  用可恢复的五阶段流水线把 CSV/TSV/JSON 或 SQLite 原始数据推进到统计、真实 PNG+PDF 和 Markdown 报告：
-  原样快照与字段对齐、非破坏清洗、描述统计与 complete-case 相关、显式独立组推断、按类型绘图、同源报告。
-  每阶段记录路径/SHA256/行数/状态及 table/query/analysis 参数，resume 仅在完全匹配时跳过，最后显式 finalize result.json。
+  用可恢复五阶段流水线把 CSV/TSV/JSON 或 SQLite 原始数据推进到统计、真实 PNG+PDF 和 Markdown 报告。
+  execute 一键 run+finalize；run/resume 保留显式 finalize。输入哈希和 table/query/outcome/group/posthoc
+  关联到各阶段，报告、统计、图和 joint complete-case 在 finalize 时重新核对，不可用推断不生成假 p。
 ---
 
-# 多步骤数据分析（multistep-data-analysis）
+# 多步骤数据分析
 
-核心是可重跑的证据链，而不是只生成一个结论或停在 profile/checkpoint。`run/resume` 顺序执行 import、clean、stats、visualize、report；任一阶段失败即停止并写 failed，后续阶段不能伪报完成。只有 `finalize` 写 `result.json`。
+目标是把原始数据可靠推进到 `/app/output/result.json`，而不是停在 profile、图或草稿。五阶段依次为 **import → clean → stats → visualize → report**；失败即停止并保留 partial 原因。
 
-## 已实现能力边界
+## 主命令：execute 一次完成运行和 finalize
 
-### 输入与快照
+先读 `/input/case.json`、`task.md` 和数据字典，使用实际发现的数据路径。以下是平台安装路径；本地从 Skill 根目录运行时把脚本路径换成 `scripts/pipeline.py`。
 
-- CSV/TSV/JSON；JSON 为行对象、`{"records":[...]}`、`{"data":[...]}` 或等长列数组。
-- SQLite `.db/.sqlite/.sqlite3`：用 `--table` 选择一个用户表，或用 `--query` 执行**一条只读 SELECT/WITH**；两者互斥。未给参数时，只有恰好一个用户表才自动选择，系统表（如 `sqlite_sequence`）不计入。
-- S1 先复制原文件到 `work/raw_snapshot/`，再从快照读取。SQLite 使用 URI `mode=ro` 并启用 `PRAGMA query_only=ON`；写语句、多语句和返回重复/空列名的查询失败。
-- 不自动做多表 join，不猜测表关系。`--query` 用于明确的只读提取，不表示 runner 提供任意多表建模能力。
-
-### 清洗、描述与相关
-
-- 原样快照、字段类型/缺失/唯一值对齐；不猜单位。
-- 非破坏清洗：标记文本缺失和重复，保留所有行，不自动插补、去重或异常剔除。
-- 数值描述统计（n、缺失、均值、样本 SD、分位数、范围）和成对 complete-case Pearson r；相关不自动给 p 值。
-
-### 显式独立组推断
-
-只有同时给出 `--outcome COLUMN --group COLUMN` 才执行；两个参数缺一个即失败。当前仅支持**独立两组或多组**，不支持也不推断配对/重复测量设计。`--paired`、`--pair-id` 或 `--design paired/repeated-measures` 会明确失败。
-
-- 按原始行对 outcome/group 做联合 complete-case；group 缺失或 outcome 缺失、非有限、不可解析的行排除，并记录零基 `row_index`、原值和原因。
-- 每组报告 n、mean、样本 SD、双侧 95% 均值 CI（Student t 逆 CDF）。
-- 有 SciPy 时执行 Shapiro-Wilk 和 median-centered Levene；无 SciPy、样本量不适用或计算失败时为 `status=unavailable`，绝不当作“假设通过”或“非正态”。
-- 两组正态性均未拒绝：方差齐性未拒绝用 Student t，否则用 Welch t；方差齐性 unavailable 时不假定等方差，使用 Welch t。任一组拒绝正态：有 SciPy 时用双侧 Mann-Whitney U，无 SciPy 时检验 unavailable。
-- 多组正态性均未拒绝：方差齐性未拒绝用 one-way ANOVA，否则用 Welch ANOVA；任一组拒绝正态：有 SciPy 时用 Kruskal-Wallis，无 SciPy 时检验 unavailable。
-- 正态性 unavailable 时不自动选择检验，检验状态、null p 和原因均如实记录。描述统计和两组描述均值差仍保留，但不指定误导性的主效应类型，`effect_size.value=null` 并给原因。
-- Student/Welch t 报 Hedges' g 及近似 95% CI；Mann-Whitney 报由 SciPy U1 计算的 rank-biserial correlation `2U/(n1*n2)-1`（first>second 为正），CI=null 并注明未实现。one-way/Welch ANOVA 报 eta-squared；Kruskal-Wallis 报 epsilon-squared `(H-k+1)/(N-k)`。检验报 statistic、df（Mann-Whitney 为 null）和 p；不把不显著解释为等效，不作因果结论。
-- 多组默认 `--posthoc holm`，`none` 关闭，两组始终为 null。主检验 unavailable 时 posthoc 直接 unavailable+reason，不生成任何 p 值。Kruskal 后的 Holm/Bonferroni 对各对双侧 Mann-Whitney U 的原始 p 校正；one-way/Welch ANOVA 后的 Holm/Bonferroni 可用各对 Welch t。Tukey 只适用于普通 one-way ANOVA，且仅在当前 SciPy 提供 `scipy.stats.tukey_hsd` 时执行；Kruskal 或 Welch ANOVA 后明确 unavailable，不冒充 Games-Howell。
-
-`scripts/stats_core.py` 是 Skill 自包含的精简适配版，分布尾概率、t 临界值、Welch df/ANOVA 和多重校正来自同工作区 `statistics-skill/scripts/stats.py` 的已测实现。t/F 分布和均值 CI 有标准库后备；Shapiro、Levene、Mann-Whitney、Kruskal 和 Tukey 的依赖边界如上。
-
-### 图与报告
-
-- 未指定 outcome/group 时：两个及以上数值列→前两列散点；一数值+分类→箱线；仅数值→直方图；仅分类→零基线计数条图。
-- 指定 outcome/group 时：按请求画联合 complete-case 分组箱线图，最多 12 个观测组。
-- 真实 PNG 300dpi + PDF、实际执行源码及 `stats_core.py` 副本、图注、调用记录、Markdown 报告和检查点。
-- `stats.json` 与 `report.md` 同源。显式推断报告包含方法选择、假设状态、df/p、效应量、CI、联合 complete-case 口径、排除行、多重比较和不确定性。
-
-**仍未实现**：自动多表 join、领域规则清洗、配对/重复测量检验、因果结论。未指定 outcome/group 时不自动做 Shapiro/Levene/t/ANOVA/非参数检验，成功结果也不强制包含推断。
-
-## 精确命令：run/resume，最后 finalize
-
-以下从 Skill 根目录执行；安装环境中的等价脚本路径为 `/skills/multistep-skill/scripts/pipeline.py`。
+**CSV/TSV/JSON 主命令（描述统计，不自动做组间推断）：**
 
 ```bash
-# CSV/TSV/JSON：描述统计，不自动推断。
-python scripts/pipeline.py run \
+python /skills/weekly-skill/scripts/pipeline.py execute \
   --case /input/case.json --data /input/data.csv \
   --work /app/work --output /app/output
+```
 
-# SQLite 单一用户表可自动选；多表时明确 --table。
-python scripts/pipeline.py run \
+**SQLite 主命令（多表数据库明确选择一个用户表）：**
+
+```bash
+python /skills/weekly-skill/scripts/pipeline.py execute \
   --case /input/case.json --data /input/study.sqlite3 --table measurements \
   --work /app/work --output /app/output
+```
 
-# 或一条只读查询；SELECT/WITH、单语句、mode=ro + query_only。
-python scripts/pipeline.py run \
-  --case /input/case.json --data /input/study.db \
-  --query 'SELECT outcome, "group" FROM measurements WHERE outcome IS NOT NULL' \
-  --work /app/work --output /app/output
+SQLite 只有一个用户表时可省略 `--table`。需要明确提取时，用一条只读 `--query 'SELECT ...'` 替代 `--table`，不要同时给两者。数据库先复制到 `work/raw_snapshot/`，再从快照以 `mode=ro + query_only` 读取。
 
-# 显式独立组推断；--outcome/--group 必须成对。多组默认 Holm。
-python scripts/pipeline.py run \
-  --case /input/case.json --data /input/study.db --table measurements \
+`execute` 等价于完整 `run` 后校验并写 `/app/output/result.json`，避免漏掉 finalize。成功退出码为 0；失败会尽量写 `status=partial` 和具体 `status_reason`，不会保留旧 success 冒充本次结果。
+
+### 何时显式 outcome/group
+
+**只有题目要求独立组比较，且已确认结果列、分组列及独立设计时，才在上述任一主命令末尾同时加入：**
+
+```bash
+--outcome score --group treatment --posthoc holm
+```
+
+- 两参数必须成对；缺失列、同列、只给一个、paired/repeated-measures 均明确失败。
+- 未给时不自动做 Shapiro/Levene/t/ANOVA/非参数检验，`inference=null`，这仍是合法成功结果。
+- 多组默认 Holm，`--posthoc none` 关闭；也可选 Bonferroni 或适用时的 Tukey。两组无 posthoc。
+- 推断和显式分组箱线图共用原始行的 **joint complete-case**：排除 group 缺失或 outcome 非有限/不可解析的行，记录零基 row_index、原值和原因。
+- 不自动插补、去重、剔异常，不支持自动多表 join、配对/重复测量或因果结论。
+
+若 `output_contract` 另有草稿中没有的必填字段，先在 `/app/work/result_draft.json` 补入真实内容，再执行下面的 `finalize`；不要编造字段值。
+
+## 兼容命令：run / resume / finalize
+
+```bash
+# run 只生成五阶段产物和 result_draft.json，不写 result.json。
+python /skills/weekly-skill/scripts/pipeline.py run \
+  --case /input/case.json --data /input/study.sqlite3 --table measurements \
   --outcome score --group treatment --posthoc holm \
   --work /app/work --output /app/output
 
-# resume 必须重复相同的数据选择和分析参数；参数变化会重跑而非错误跳过。
-python scripts/pipeline.py resume \
-  --case /input/case.json --data /input/study.db --table measurements \
+# resume 必须重复相同数据选择和分析参数；只跳过完全匹配的阶段。
+python /skills/weekly-skill/scripts/pipeline.py resume \
+  --case /input/case.json --data /input/study.sqlite3 --table measurements \
   --outcome score --group treatment --posthoc holm \
   --work /app/work --output /app/output
 
-# 最后显式 finalize；run/resume 不写 result.json。
-python scripts/pipeline.py finalize \
-  --case /input/case.json \
-  --draft /app/work/result_draft.json \
+# run/resume 后必须显式 finalize。
+python /skills/weekly-skill/scripts/pipeline.py finalize \
+  --case /input/case.json --draft /app/work/result_draft.json \
   --output /app/output/result.json
 ```
 
-`--output` 是产物目录，不是 result 文件。`run` 重新执行五阶段；`resume` 比较输入路径、SHA256 和附加 options，并重算所有声明输出 SHA256。**只有检查点 status=complete 且输入、table/query、outcome/group/posthoc/design、输出哈希全部一致才跳过**。缺文件、篡改、源码或 `stats_core.py` 变化都会重跑。失败检查点写 `status=failed` 和原因，run/resume 返回非零并生成 partial 草稿。
+## 五阶段产物与统计边界
 
-普通 `read-data/field-align/profile/checkpoint/report` 也只写明确指定产物，不自动覆盖 `result.json`。独立 SQLite 读取示例：
+| 阶段 | 实际产物与行为 |
+|---|---|
+| import | 原文件快照、`aligned.json`、`field_map.json`；字段类型/缺失/唯一值，不猜单位 |
+| clean | `clean.json`、`cleaning.json`；标记文本缺失和重复但保留所有行，逐步记录行数 |
+| stats | `stats.json`；数值描述、成对 complete-case Pearson r（不自动给 p），可选独立组推断 |
+| visualize | `analysis_figure.png` 300dpi、PDF、实际源码、图注、invocation 和 `figure_spec.json` |
+| report | `report.md` 直接读取中间 JSON；最后由 finalize 生成 `result.json` |
 
-```bash
-python scripts/pipeline.py read-data /input/study.db --table measurements -o /app/work/data.json
-python scripts/pipeline.py read-data /input/study.db --query 'SELECT * FROM measurements' -o /app/work/data.json
-```
+显式独立组分析给出各组 n/mean/样本 SD/均值 95% CI、假设状态、检验 statistic/df/p 和效应量。无 SciPy 或样本量不适用时假设为 `unavailable`，不当作通过；无法选择或执行检验时 `p=null` 且给原因，posthoc 不生成 p。
 
-## 五阶段实际产物
+Student/Welch t 用 Hedges' g 及近似 CI；Mann-Whitney 用 `2*U1/(n1*n2)-1` 的 rank-biserial correlation（CI 未实现则 null）；ANOVA 用 eta²，Kruskal-Wallis 用 epsilon²。Kruskal 后 Holm/Bonferroni 对 pairwise Mann-Whitney 校正并报告同样的 rank-biserial effect；普通/Welch ANOVA 后 pairwise Welch t 报 Hedges' g。Tukey 仅用于普通 one-way ANOVA，绝不冒充 Welch 后的 Games-Howell。
 
-```text
-S1 import    raw_snapshot/<原文件>, aligned.json, field_map.json
-S2 clean     clean.json, cleaning.json
-S3 stats     stats.json（含 inference/inferential_tests；未请求时 inference=null）
-S4 visualize output/analysis_figure.{png,pdf,py}, output/stats_core.py,
-              figure_spec.json, caption, invocation
-S5 report    output/report.md
-              checkpoints/{import,clean,stats,visualize,report}.json
-              checkpoints/manifest.json, work/result_draft.json
-最后          finalize -> output/result.json
-```
+## resume 与 finalize 的硬校验
 
-### S1 导入与字段对齐
+- 每阶段记录输入/输出绝对路径、SHA256、bytes、行数和状态。import 将 `format/table/query` 关联到数据输入；stats/visualize/report 将 `design/outcome/group/posthoc` 关联到分析输入；visualize/report 还绑定 case/data 实际依赖和 output 目录，换输出目录不会复用旧图或报告。
+- resume 只有检查点 complete、所有输入和 options 匹配、所有声明输出重算 SHA256 一致才跳过。数据字节相同但 query/table 或 outcome/group 改变也会重跑下游。
+- finalize 重读五个 checkpoint 和 manifest，重算输入/输出哈希；绑定草稿统计到 `report.numbers_from` 的 stats.json，绑定报告、图和 figure_spec 到对应阶段输出。
+- 显式推断必须满足：图 `n_plotted == inference.n_complete`，图各组顺序/n 与统计一致；`n_input=n_complete+n_excluded`，排除数与排除行一致。
+- output_contract 必填字段/类型、case_id 同值同 JSON 类型、PNG/PDF 实测、报告无 `{{...}}` 均校验。任意 stats/report/图篡改、假 p、占位符或缺阶段会转 partial 并非零退出。
 
-- 原始文件先复制，之后从快照解析；`aligned.json.meta` 记录原 source、snapshot，以及 SQLite table/query。
-- 记录行列数、字段 inferred_type、missing、unique、unit；单位未知标 `unknown(查字典)`。
-- 空表、重复表头、不等长 JSON 列、缺 outcome/group 列或非法 SQL 直接失败，不猜修复。
+更多字段规则、独立回填命令和方法说明见 `references/pipeline-reference.md`。
 
-### S2 清洗与行数影响
-
-- 只标注常见文本缺失 token，不把 `-999` 等数值擅自当缺失；领域哨兵需字典依据。
-- 重复行报告但保留；无任务依据不均值填充、不整行删除、不去重、不剔异常。
-- `cleaning.json` 每步写 `rows_before/rows_after/rows_removed/rule/reason`。推断阶段的联合 complete-case 排除另行写入 `stats.json`，不会伪装成全局清洗删行。
-
-### S3 统计
-
-- SD 为样本 SD；Pearson r 使用每对字段自己的 complete-case 并写 n。
-- 无显式 outcome/group：`inference=null`、`inferential_tests=[]`，相关 `p_value=null`。
-- 有显式 outcome/group：`inference` 和 `inferential_tests[0]` 包含同一独立组结果；假设 unavailable、检验 unavailable 与成功状态严格区分。
-
-### S4/S5 图与同源报告
-
-- PNG 重读实测 dims/DPI/SHA256，PDF 检查文件头和 EOF；调用记录保留完整 table/query/outcome/group/posthoc 参数。
-- 报告直接读取中间 JSON，不手敲另一套数字；生成后检查无 `{{...}}` 残留。
-
-## 检查点、manifest 与恢复
-
-每阶段 checkpoint 和 manifest 记录：
-
-- `stage/status`：成功 complete，异常 failed。
-- `inputs/outputs`：绝对路径、SHA256、bytes，数据类产物带 n_rows。
-- import 的数据输入另带 `options.format/table/query`；stats/visualize/report 的源码输入另带 `options.design/outcome/group/posthoc`。即使 DB 文件字节未变，table 或 query 改变也不会错误跳过。
-- 阶段级 `n_rows/rows_before/rows_after`；可视化阶段 n_rows 是实际绘制行数。
-- manifest 的 `pipeline_status` 为 running/success/failed，能力边界随清单保存。
-
-某阶段重跑后，后续阶段以其新产物 hash 决定是否可跳过；失败停止，不沿用旧 success。
-
-## 独立报告数字回填
-
-```bash
-python scripts/pipeline.py report \
-  --template /app/work/report.template.md \
-  --data /app/work/stats.json \
-  --out /app/output/report.md
-```
-
-优先精确 dotted key；仅当 leaf 唯一时允许简写。未解析 key、同 leaf 多候选、未闭合或残留 `{{...}}` 都会保留可见占位符、写 `filled:false`、`status=partial`、具体 `status_reason`，进程返回非零。
-
-## result 草稿与 finalize 规则
-
-草稿包括 case_id、显式状态、pipeline、analysis_request、data_summary、field_map、cleaning、statistics、figures、report、checkpoints、manifest、evidence 和 uncertainty。成功草稿不代表已 finalize。
-
-`finalize` 最后执行并保证：
-
-1. case_id 非空且草稿与 case 同值、同 JSON 类型；状态显式，非 success 必须有原因。
-2. 校验可识别 output_contract 的 required/properties、required_fields、fields 或简单字段映射及已识别类型。
-3. 所有引用的快照、统计、报告、manifest、checkpoint、图件等存在且非空；PNG/PDF 可重读，声明 dims/DPI 与实测一致。
-4. success 必须有真实图、可读 report、无残留占位符和五个 complete 阶段；**无 analysis_request 时不要求推断**。
-5. 有显式 outcome/group 时，必须有匹配的 `statistics.inference`，含设计、假设、检验、df/p 字段、效应量、各组 n/mean/SD/CI 和可核对的 complete-case 计数。假设或检验因依赖不可用而 unavailable 可以保留，但必须有原因；不得缺失整段结果或把 unavailable 伪报成功。
-6. 任一失败写 partial + status_reason；原子写入后重读比较，再标 `finalization.reread_verified=true`。
-
-finalize 之后不要再运行会改变声明产物的普通子命令；若有改动，必须重新生成草稿并再次 finalize。
-
-## 本地测试
+## 本地验证
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-实际运行 **20 项测试：19 项通过、1 项跳过**（`Ran 20 tests ... OK (skipped=1)`）；原 15 项全部通过。当前运行时没有 SciPy，因此真实 SciPy 的 U1 方向/epsilon² 用例明确跳过，已知 U/H 的对应 mocked 分支均实际通过。另有真实五阶段用例实际验证 null 效应字段报告、主检验 unavailable 时 posthoc 无 p 及 finalize 不强制效应量 CI。覆盖：原 CSV/JSON/SQLite 回归、真实 PNG/PDF/report/checkpoints、resume/finalize、参数检验参考值、rank-biserial 方向、Kruskal epsilon²、Kruskal 后 Mann-Whitney 校正和 Welch+Tukey 不适用。测试使用当前已有依赖，无需安装新包。
+当前实测 **25 项：24 通过、1 跳过**；跳过项需要真实 SciPy，mocked 非参数分支已测试。覆盖真实 SQLite 五阶段、execute 一键 finalize、resume 参数及输出目录关联、报告/图/joint n 一致、任意数字篡改与占位符失败、不可用推断无假 p、非参数 posthoc effect 和统计参考值。无安装步骤。

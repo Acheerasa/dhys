@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 200 100" data-figure-id="fig1" data-style-id="test-style"
+     data-orientation="horizontal" font-family="Arial">
+  <rect x="0" y="0" width="200" height="100" fill="#FFFFFF"/>
+  <g data-node-id="n1" data-object="objectA" data-asset="assets/asset.svg#icon">
+    <use href="assets/asset.svg#icon" x="35" y="30" width="24" height="24"/>
+    <text x="47" y="70" font-size="10">A</text>
+  </g>
+  <g data-node-id="n2" data-object="objectA" data-asset="assets/asset.svg#icon">
+    <use href="assets/asset.svg#icon" x="135" y="30" width="24" height="24"/>
+    <text x="147" y="70" font-size="10">B</text>
+  </g>
+  <path d="M65 45 H135" stroke="#000000" fill="none"/>
+</svg>

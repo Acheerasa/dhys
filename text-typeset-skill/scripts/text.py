@@ -32,17 +32,23 @@ def _utf8_stdio():
             pass
 
 
-# 常见单位/符号不规范写法 -> 规范写法
+# 常见单位/符号不规范写法 -> 规范写法；仅给建议，不替代题目给定文本。
+SUPERSCRIPT_DIGITS = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def _scientific_notation(match):
+    return "×10⁻" + match.group(1).translate(SUPERSCRIPT_DIGITS)
+
+
 UNIT_FIXES = [
     (r"\bug\b", "μg", "微克，μ 为希腊字母，勿用 u 代替"),
     (r"\bum\b", "μm", "微米，勿用 u 代替"),
-    (r"\bng\b", "ng", "纳克（ng 本身规范，无修正）"),
     (r"\bm2\b", "m²", "平方米，用上标 2"),
     (r"\bm3\b", "m³", "立方米，用上标 3"),
     (r"\bcm2\b", "cm²", "平方厘米，用上标"),
     (r"\bcm3\b", "cm³", "立方厘米，用上标"),
     (r"\bm/s2\b", "m/s²", "加速度单位，用上标 2"),
-    (r"x10-(\d+)", r"×10⁻\1", "科学计数法，用 ×10 与上标负指数"),
+    (r"x10-(\d+)", _scientific_notation, "科学计数法，用 ×10 与上标负指数"),
     (r"(\d+)\s*oC", r"\1 °C", "摄氏度，用 °C 且数字与单位间留空格"),
     (r"\bdeg\s*C\b", "°C", "摄氏度，用 °C"),
     (r"\bdeg\s*F\b", "°F", "华氏度，用 °F"),
@@ -50,12 +56,14 @@ UNIT_FIXES = [
 
 
 def fix_units(text):
-    """返回文本中发现的单位写法问题与修正建议。"""
+    """返回文本中发现的单位写法问题与具体修正建议。"""
     issues = []
     for pat, repl, note in UNIT_FIXES:
-        if re.search(pat, text):
-            issues.append({"pattern": pat, "found": re.search(pat, text).group(0),
-                           "suggestion": repl, "note": note})
+        match = re.search(pat, text)
+        if match:
+            suggestion = repl(match) if callable(repl) else match.expand(repl)
+            issues.append({"pattern": pat, "found": match.group(0),
+                           "suggestion": suggestion, "note": note})
     return issues
 
 
@@ -113,7 +121,10 @@ def verify_labels(labels, expected, target=None):
             entry["language_ok"] = language_ok(text, target)
             entry["language"] = language_of(text)
         results.append(entry)
-    return {"labels": results, "all_match": all(r.get("match") is not False for r in results)}
+    actual_ids = [r.get("id") for r in results]
+    complete = len(actual_ids) == len(set(actual_ids)) and set(actual_ids) == set(exp)
+    all_match = bool(results) and complete and all(r.get("match") is True for r in results)
+    return {"labels": results, "all_match": all_match}
 
 
 def main(argv=None):

@@ -1,0 +1,18 @@
+{
+  "case_id": "example-only-explicit-workorder",
+  "output_contract": {
+    "required": [
+      "case_id",
+      "status",
+      "cleaned_table",
+      "quality_report",
+      "cell_audit",
+      "rules_applied",
+      "change_log",
+      "conversion_log",
+      "evidence",
+      "uncertainty"
+    ],
+    "required_artifacts": ["cleaned_data.csv"]
+  }
+}

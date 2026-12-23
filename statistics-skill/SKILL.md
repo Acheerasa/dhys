@@ -1,170 +1,216 @@
 ---
 name: statistical-analysis
 description: >-
-  对科研数据做规范、可复核的统计分析与结果解读：先读数据字典与字段口径，
-  处理缺失/异常/重复记录，再做描述统计、正态性与方差齐性等假设检验，据此选择
-  匹配研究设计的推断方法（t/Welch/Mann-Whitney/ANOVA/Kruskal-Wallis/卡方等），
-  给出效应量、置信区间与多重比较校正，最后把结论翻译成区分统计显著与实际意义的
-  解读。当任务需要描述统计、假设检验、组间比较、效应量、置信区间、统计图表或
-  运行平台给定的统计分析案例时使用。
+  对科研数据做规范、可复核的统计分析与结果解读：先读数据字典和字段单位，审计缺失、
+  异常与重复记录，按独立/配对设计和统计假设选择检验，交付描述统计、效应量、CI、
+  多重比较、真实图表、SQLite 查询与来源证据，并生成符合 output_contract 的 result.json。
+  适用于 CSV/JSON/SQLite 的描述统计、组间比较、相关/分类分析、统计图表和科研统计案例。
 ---
 
-# 统计分析与结果解读（statistical-analysis）
+# 统计分析与结果解读
 
-把一份科研数据变成**数字正确、方法匹配、可复核、可写进报告**的统计结论。本 Skill 围绕五个目标工作：
+目标不是多算几种检验，而是让每个结论都能回答：**数据从哪里来、哪些行进入计算、为什么选这个方法、差异多大且多不确定、最终文件是否真的落盘。**
 
-- **描述统计**：正确给出样本量、中心位置（均值/中位数）、离散程度（SD/IQR）、分位数与分布形态（偏度/峰度/正态性），并说明每个统计量的**口径与单位**。
-- **推断统计**：先做正态性、方差齐性等**假设检验**，再根据数据分布、样本量和设计结构（配对/独立、两组/多组）选择检验方法；处理多重比较与配对结构，避免方法误用。
-- **效应量**：给出与设计匹配的效应量（均值差的标准化效应量、方差分析的解释比例、分类数据的关联强度），说明口径、方向与置信区间。
-- **置信区间**：为关键估计给出区间并说明含义；保证区间与检验结论、样本量和不确定性水平一致；不把区间误读为个体取值范围。
-- **结果解释**：把统计结论翻译成科研人员能判断的表述；区分统计显著与实际意义；标注不适用条件、剩余不确定性和需要人工确认的环节。
+## 启动与收束硬要求
 
-判断做没做对，看三件事：**统计量数值是否对**、**检验方法是否与分布/样本/设计匹配**、**他人能否用同一数据同一代码复跑出同一组数字**。
+1. 先读 `/input/case.json`、`/input/task.md`、实际数据字典和材料清单。字段语义、类型、单位、分类水平、缺失哨兵与主键只能以真实材料为依据；不能根据 Concrete/Iris/Wine 等名称补造答案。
+2. 在 `/app/work` 保留原始文件快照或规范化快照、来源 SHA-256、查询 SQL、中间 JSON 和命令；最终可编辑结果及图表放 `/app/output`。
+3. **不能只运行 describe/compare 就结束。** 这些诊断命令不会生成最终 `result.json`。
+4. 最稳妥的主路径是一键 `execute`（等价于 `run` 后立刻 `finalize`）。若必须分步，最后一条分析命令之后仍要显式执行 `finalize`。
+5. `finalize` 返回 0 表示 success；返回 2 表示已写出 partial 结果，必须读 `status_reason`；返回 1 表示写入/读取等失败。返回 2 不等于没有结果。
 
-## 运行时工具优先（主路径，必读）
+## 一键主路径
 
-优先运行 `scripts/stats.py`。有 SciPy 时用 SciPy 做 Shapiro-Wilk、Levene 与相应检验；无 SciPy 时，t/F/卡方尾概率用不完全 beta 与上尾 regularized gamma Q 计算，**不用双侧正态近似冒充卡方 p 值**。Shapiro/Levene 不可用时状态为 `unavailable`，不会据此宣称非正态并自动切换非参数检验。
-
-诊断子命令只向 stdout 或显式 `/app/work` 文件写中间结果，**不会自动创建或覆盖 `/app/output/result.json`**；输入错误、计算不可用或校验失败时 CLI 非零。最终只能由以下命令写 `result.json`：
+Harbor 中 Skill 安装在 `/skills/weekly-skill`，工作目录是 `/app/work`，所以不要依赖相对脚本路径：
 
 ```bash
-python scripts/stats.py finalize --case /input/case.json --draft /app/work/result_draft.json --output /app/output/result.json
+STATS=/skills/weekly-skill/scripts/stats.py
 ```
 
-`finalize` 严格复制 `case_id`，草稿必须显式提供合法 `status`：`success`/`partial`/`unable_to_judge`/`refused`；缺失或非法时写 `partial` 与具体 `status_reason`，绝不默认成功。它检查可识别契约中的必填顶层字段、空值及显式必需产物；`uncertainty`/`unreported`/`conflicts`/`change_log`/`warnings`/`limitations` 等诊断字段可用 `[]` 或 `{}` 明确表示无发现，其他核心结果字段仍不得为 `null`、空串、空数组或空对象。其他校验问题写 `partial` 与 `status_reason`，未知形态写 `unmapped`/`uncertainty`，写后重读核验。可识别字段声明为字符串数组，或对象的 `required`/`required_fields`/`fields`（也支持 JSON Schema `properties`）；必需产物用 `required_artifacts`/`artifacts` 路径数组显式声明，相对路径以最终 `result.json` 所在目录解析。其他形态不猜测。
+本地检出仓库测试时可等价使用 `scripts/stats.py`。以下命令均使用上面的 `$STATS`：
 
-## 何时使用
+```bash
+python "$STATS" execute /实际路径/data.csv \
+  --outcome 实际结局列 --group 实际分组列 \
+  --draft /app/work/result_draft.json \
+  --case /input/case.json --output /app/output/result.json
+```
 
-- 任务要求描述统计、假设检验、组间比较、效应量、置信区间、统计图表或结果解读。
-- 输入中有 `/input/case.json`、`/input/task.md`，材料给出数据表、SQLite 数据库或数据字典。
+- SQLite 将第一个参数换成实际 `.db/.sqlite/.sqlite3`，并加 `--table 实际表名`，或加 `--query '实际 SELECT ...'`；二者互斥。多表数据库不能靠默认猜表。
+- 配对设计加 `--paired --pair-id 实际配对ID列`。没有可靠配对身份时不得把独立数据或行顺序当作配对。
+- 相关分析用 `--x 列1 --y 列2`，默认 `--correlation-method auto`；也可显式 `pearson|spearman`。
+- 多组时默认 `--posthoc auto`：标准 ANOVA 后尝试 Tukey，Welch ANOVA 后用 Welch+Holm，Kruskal–Wallis 后用 Mann–Whitney+Holm。主检验不可用则只记录 unavailable，**不产生任何 posthoc p 值**。
+- 有比较/相关任务时默认生成真实 `chart.png`；execute 默认放最终输出目录。可用 `--chart /app/output/含义明确.png` 指定路径；仅确无图表要求时用 `--no-chart`。
+- 可重复执行同一命令。新运行会重算状态，不保留上次 partial 状态或同路径旧图表记录；运行失败会清除本次草稿中可能误导的旧计算字段，再诚实 finalize 为 partial。
+- 自动生成的草稿仍需对照 `output_contract` 检查。题目另要求的数据库字段、业务解释、人工单位映射等必须补齐；不可用占位符冒充完成。
 
-## 输入约定（Harbor runtime）
+### 最小输入与示意输出
 
-- `/input/case.json`：案例标识（`case_id`）、材料路径、任务要求与 `output_contract`。
-- `/input/task.md`：任务说明。
-- 材料（以实际路径为准，不要假设文件名）通常包含：数据表（CSV/JSON）或 **SQLite 数据库**、数据字典（字段名 → 语义、类型、单位、分类水平）。
-- 工作目录 `/app/work`，最终产物写入 `/app/output/`。
+以下仅是最小接口示例，**不是正式案例结果**。`tiny.csv`：
 
-**先读 `case.json`、`task.md`、数据字典，再动数据。** 实际输入文件与字典是唯一事实依据；不依据错误的领域标签补造数据。
+```csv
+x,y
+1,2
+2,4
+3,5
+4,8
+```
 
-## 核心流程（按序执行，可回退重跑）
+```bash
+python "$STATS" execute tiny.csv --x x --y y \
+  --correlation-method pearson --draft work/draft.json \
+  --case case.json --output output/result.json
+```
 
-1. **读边界与语义**：读 `case.json`/`task.md`，确定数据路径、字典路径、`output_contract`。**先读字典**：逐字段记录名称、语义、类型（数值/分类/日期）、单位、分类水平、缺失哨兵。
-2. **读数据**：SQLite 用 `sqlite3` 查询（`scripts/stats.py read-db`），CSV/JSON 用 `scripts/stats.py read-table`；记录来源、版本、行数列数、字段类型（数值被存成文本是常见故障，先修）。
-3. **原样快照**：原始数据复制到 `/app/work/raw_snapshot/`，任何处理只作用于副本，不覆盖原文件。
-4. **数据准备（不静默）**：
-   - 缺失值：按字典区分哨兵（空/-999/NA/<LOD/未检出），只**标注**，不均值填充、不整行删除；整行删除必须在报告写明"删了几行、按什么规则"。
-   - 异常值：物理上下限 + 分布诊断标注；不静默剔除，剔除要写理由与影响。
-   - 重复记录：主键 + 近似归一去重，保留依据写明。
-   - 字段口径：数值/文本类型修复、单位换算留映射。
-5. **描述统计**：`scripts/stats.py describe` 输出 n、缺失数、均值/中位数、SD/IQR、min/max、四分位数、偏度、峰度；每个统计量标口径（如"均值，含/不含缺失，单位"）。
-6. **假设检验（选方法前必做）**：连续结局的每组做 **Shapiro-Wilk 正态性**（3≤n≤5000）；方差齐性用 **Levene**；状态只能是 `supports`/`rejects`/`unavailable`，并记录 p。`unavailable` 不等于拒绝正态。
-7. **选方法与推断**：按「检验方法选择表」选；算出统计量、自由度、p 值、方向。相关分析必须按原始行做 x/y **联合 complete-case**，记录排除行，不能分别删缺失后截断。配对比较必须提供并校验 `pair_id`。
-8. **效应量与置信区间**：按设计算 Cohen's d / Hedges' g / η² / Cramér's V，给 CI 与大小判定；CI 必须对应所报效应量。
-9. **多重比较校正**：多组两两比较用 Tukey HSD（方差分析后）或 Holm/Bonferroni；写清校正方法与校正后 p。可执行 `python scripts/stats.py posthoc /app/work/data.json --outcome y --group group --method holm -o /app/work/posthoc.json`；`--method tukey` 仅在 SciPy/statsmodels 可用时给结果，否则明确 `unavailable`。
-10. **结果解释与图表**：把结论翻译成科研表述；按数据选图（连续-连续散点、分组-连续箱线/小提琴、分类-分类堆叠条形）；图与统计数字一致。
-11. **草稿与最终落盘**：先写 `/app/work/result_draft.json`，再执行上面的精确 `finalize` 命令；这是唯一写 `/app/output/result.json` 的步骤。
-
-## 检验方法选择表（选错即失分，务必照此）
-
-| 设计 | 结局类型 | 条件 | 用哪个 |
-|---|---|---|---|
-| 两组独立 | 连续 | 正态 + 方差齐 | 两样本 Student's t |
-| 两组独立 | 连续 | 正态 + 方差不齐 | Welch's t |
-| 两组独立 | 连续 | 非正态 | Mann-Whitney U |
-| 两组配对 | 连续 | 差正态 | 配对 t |
-| 两组配对 | 连续 | 差非正态 | Wilcoxon 符号秩 |
-| 三组及以上独立 | 连续 | 正态 + 方差齐 | 单因素 ANOVA（报告 df1/df2） |
-| 三组及以上独立 | 连续 | 正态 + 方差不齐 | Welch ANOVA（报告 df1/df2） |
-| 三组及以上独立 | 连续 | 非正态 | Kruskal-Wallis |
-| 三组及以上重复测量 | 连续 | 正态/球形 | 重复测量 ANOVA（球形不成立用校正） |
-| 三组及以上重复测量 | 连续 | 非正态 | Friedman |
-| 两分类 | 分类 | 期望频数 ≥5 | Pearson 卡方 |
-| 两分类 | 分类 | 期望频数 <5 | Fisher 精确检验 |
-| 相关性 | 连续-连续 | 正态 | Pearson r |
-| 相关性 | 连续-连续/序数 | 非正态 | Spearman ρ |
-
-**禁止**：三组数据塞进两样本 t 检验；非正态小样本套参数方法；多重比较不校正；只报 p 值不报效应量与 CI；把 `unavailable` 当作“已证明非正态”。方差齐性不可用但各组正态性支持时，采用不假定等方差的 Welch 方法并注明；正态性不可用时自动推断状态也为 `unavailable`，CLI 非零。
-
-配对命令必须写 `--pair-id`，例如 `python scripts/stats.py compare /app/work/data.json --outcome y --group time --paired --pair-id subject_id -o /app/work/paired.json`。每个 `pair_id` 必须在两组各出现一次；重复、缺组、缺 `pair_id` 都报错，不能按筛选后的数组 `zip`。
-
-## 效应量与置信区间（必须给，判定阈值）
-
-- **独立两组均值差**：Cohen's d = (m1−m2)/s_pooled；|d|：0.2 小 / 0.5 中 / 0.8 大；小样本用 Hedges' g（去偏）。脚本主报 Hedges' g，其 CI 也是 **g 的正态近似区间** `g ± z·sqrt((n1+n2)/(n1·n2)+g²/(2(n1+n2)))`，不是非中心 t 区间；不得把 d 的 CI 错配给 g。
-- **配对**：Cohen's dz = mean(diff)/SD(diff)。
-- **ANOVA**：η² = SS_between/SS_total（0.01 小 / 0.06 中 / 0.14 大），更推荐 ω²（去偏）。
-- **分类关联**：行类别和列类别分别取各自观测值，列联表可为 r×c 非方阵。Cramér's V 始终由未作 Yates 校正的 Pearson χ² 计算：sqrt(χ²/(n·min(r−1,c−1)))；即使主报 Fisher，也绝不拿 odds ratio 代入。V=0 标 negligible，不标 large。
-- **置信区间**：均值 CI = mean ± t_{1−α/2,df}·SE，t 临界值由实际自由度的逆 CDF 求取，不用最近自由度查表或在大样本直接换成 1.96；关键估计都配区间，并说明"区间是估计的不确定范围，不是个体取值范围"。
-
-## 结果解释（区分统计显著与实际意义）
-
-- p < α：说"在 α 水平下拒绝原假设、数据提供了组间差异的证据"，**不说"证明有效/证明相等"**。
-- 同时报告效应量大小 + CI：p 小但 d 很小 → 统计显著但实际意义小，照实说。
-- 假设检验的结论要写明：正态性/方差齐性是否满足、若不满足改用了什么方法、多重比较是否校正。
-- 剩余不确定性、样本量不足、组内方差为零、字段口径不明等，进 `uncertainty` 或 `manual_review`。
-
-## 输出契约（result.json）
-
-字段名以 `case.json` 的 `output_contract` 为准，同时尽量给出：
+示意输出节选（字段会随实际契约与版本增加）：
 
 ```json
 {
-  "case_id": "<原样复制>",
-  "status": "success | partial | unable_to_judge | refused",
-  "status_reason": "<非 success 必填>",
-  "data_summary": {"source": "...", "n_rows": 150, "n_cols": 5, "field_types": {"sepal_length": "numeric", "species": "categorical"}},
-  "data_preparation": {"missing": [...], "outliers": [...], "duplicates_removed": 0, "rows_removed": 0, "change_log": [...]},
-  "descriptive_stats": {"sepal_length": {"n": 150, "missing": 0, "mean": 5.84, "sd": 0.83, "median": 5.80, "q1": 5.1, "q3": 6.4, "min": 4.3, "max": 7.9, "unit": "cm", "note": "口径说明"}},
-  "assumption_checks": {"normality": {"method": "Shapiro-Wilk", "group": "...", "W": 0.976, "p": 0.12, "conclusion": "不拒绝正态"}, "variance_homogeneity": {"method": "Levene", "stat": 1.2, "p": 0.28, "conclusion": "方差齐"}},
-  "inference": {"test": "Welch's t", "statistic": 1.96, "df": 98.3, "p": 0.05, "direction": "A > B", "groups_compared": ["A", "B"]},
-  "effect_size": {"type": "Cohen's d", "value": 0.42, "ci": [0.02, 0.82], "magnitude": "medium"},
-  "confidence_intervals": [{"estimate": "mean A - mean B", "value": 0.35, "ci": [0.01, 0.69], "level": 0.95, "interpretation": "..."}],
-  "multiple_comparison": {"method": "Tukey HSD", "adjusted_p": [...]},
-  "interpretation": {"conclusion": "科研表述", "significance": "statistically significant", "practical_importance": "medium", "caveats": [...]},
-  "charts": [{"type": "boxplot", "variables": ["species", "sepal_length"], "reason": "分组连续变量比较"}],
-  "evidence": [{"item": "统计量", "source": "代码 stats.py describe", "value": "..."}],
-  "uncertainty": [...], "unreported": [...], "conflicts": [...],
-  "change_log": [...]
+  "case_id": "demo",
+  "status": "success",
+  "data_summary": {"source": "tiny.csv", "n_rows": 4, "n_cols": 2},
+  "inference": {
+    "method": "pearson", "n": 4, "n_excluded": 0,
+    "missing_policy": "joint complete-case by original row",
+    "r": 0.981156, "p": 0.018844
+  },
+  "effect_size": {
+    "type": "Pearson r", "value": 0.981156,
+    "ci": [0.351904, 0.999623], "ci_method": "Fisher z normal approximation"
+  },
+  "charts": [{"status": "success", "type": "scatterplot", "path": "output/chart.png"}]
 }
 ```
 
-- **每个数字都能由代码复算**：统计量、p 值、效应量、CI 的来源写进 `evidence`，随机种子/版本记录在 `change_log`。
-- **不做样本量估算、不写论文**（超出本课题，不重复计入）；材料缺失/无法判断/运行失败分别说明。
-- **部分完成也先落盘**，诚实标注，再增量改进（预算 64 请求 / 900 秒 / 16384 tokens）。
+示意图表记录代表真实文件；实际记录还含 `bytes`、`sha256`、选择理由和 matplotlib 版本，finalize 会重新读取并校验文件，而不是只接受一段“建议画散点图”的文字。
 
-## 异常处理
+## 分步兼容路径
 
-| 情况 | 识别 | 处置 |
+已有流程不必改写为 execute：
+
+```bash
+# CSV/JSON；SQLite 用 read-db --table 或 --query
+python "$STATS" read-table /实际路径/data.csv -o /app/work/data.json
+python "$STATS" describe /app/work/data.json -o /app/work/describe.json
+python "$STATS" compare /app/work/data.json \
+  --outcome y --group group -o /app/work/compare.json
+
+# 多组才需要；显式传入主结果。省略 --main-result 时会先内部重跑主检验。
+python "$STATS" posthoc /app/work/data.json --outcome y --group group \
+  --main-result /app/work/compare.json --method holm -o /app/work/posthoc.json
+
+# 真正交付图表及其元数据
+python "$STATS" chart /app/work/data.json --outcome y --group group \
+  --output /app/output/y_by_group.png -o /app/work/chart.json
+
+# 汇总草稿后必须收束
+python "$STATS" finalize --case /input/case.json \
+  --draft /app/work/result_draft.json --output /app/output/result.json
+```
+
+`run` 与 `execute` 使用相同参数和分析逻辑，但 run 不需要 `--case/--output`，只写草稿和 `/app/work/run_input_snapshot.json`，绝不写最终 result：
+
+```bash
+python "$STATS" run data.csv --outcome y --group group \
+  --draft /app/work/result_draft.json
+# 人工补充题目特有字段、单位与解释后，再执行上面的 finalize。
+```
+
+## 数据质量与来源口径
+
+### 缺失、异常、重复
+
+- `describe`/`run` 输出每列原始 n、有限数值 n、缺失数/率、不可解析或非有限数，以及均值、SD、中位数、Q1/Q3、IQR、min/max、偏度、峰度。SD 用 n−1，分位数用 type-7；偏度/峰度分别采用 SciPy bias=False 等价的样本校正值和 fisher=True 的超额峰度，输出中注明口径。
+- 联合分析按**原始行**排除：比较要求 outcome+group 同行完整；相关要求 x+y 同行完整；分类要求两个分类字段同行完整。排除行/配对和 n_excluded 必须入报告，不能分别删缺失后截断 zip。
+- 1.5×IQR 之外只标为 `outlier_candidates`，不是自动错误，更不自动删除。物理边界和领域规则优先。
+- 完全相同的行只标为 `exact_duplicate_candidate_groups`。重复测量可能是合法观测，必须按字典主键/实验设计决定；默认 `duplicates_removed=0`、`rows_removed=0`。
+- 缺失哨兵必须来自字典；不把 0、9999、-999 全局当缺失，不把缺失填成 0 或均值。
+
+### SQLite/CSV 证据
+
+`read-db` 开启 SQLite query-only，安全引用表名，记录：实际/解析后来源路径、SHA-256、可用表、所选表、原 query、实际执行 SQL、行列数、SQLite 版本、每列 declared type、observed storage classes、推断类型和缺失/数值计数。查询重复列名会报错，应显式 SQL alias；查询无表格结果、连接失败或表不存在不得猜数据。
+
+CSV 记录编码、分隔符、 malformed rows、空行跳过数和同样的来源/字段元数据。数值存成文本会显示 storage/inferred 差异。**数据库和文件本身通常不提供科研单位**；`unit_status` 会标 unknown，必须回到数据字典补单位和来源，不能猜 μg/mg、cm/mm。
+
+需要把字典口径送入一键流程时，先 `read-table ... -o /app/work/data.json`，再在副本的 `meta.fields.<列名>` 填入真实的 `unit`、`declared_type`/语义和字典来源，再以该 JSON 作为 execute 输入；不要改原始 CSV/DB。脚本会保留已有 fields/unit，并在描述统计标 `unit_status=reported`。
+
+## 假设与设计驱动的方法选择
+
+SciPy 可用时做 Shapiro–Wilk（每组或配对差值，3≤n≤5000）和 Levene(center=median)。状态只有 `supports/rejects/unavailable`；unavailable 不等于非正态，也不能触发非参数 p 值。方差齐性 unavailable 而正态性支持时，用不假定等方差的 Welch 并注明。
+
+| 真实设计 | 条件 | 主方法 |
 |---|---|---|
-| 数值存成文本 | 读入后字段类型为 str | 先解析数值，失败标 `parse_error`，不猜值 |
-| 缺失/异常/重复 | 哨兵/物理边界/主键重复 | 只标注或写明删除依据，不静默 |
-| 组内方差为 0 | SD=0 | 不做参数检验，标 `degenerate`，说明 |
-| 样本量不足 | 组内 n 太小 | 用精确/非参数方法，标 `uncertainty` |
-| 正态性不满足 | Shapiro-Wilk p<0.05 | 改非参数或对数变换，写清 |
-| 方差齐不满足 | Levene p<0.05 | 用 Welch 校正，写清 |
-| 多重比较 | 多组两两比较 | Tukey HSD / Holm / Bonferroni，写清 |
-| 数据库连接失败/表缺失 | sqlite3 报错 | `status=unable_to_judge`，说明缺什么，不猜 |
-| 字段单位不明 | 字典无单位 | 标 `uncertainty`，不擅自换算 |
-| 脚本失败 | stats.py 报错 | 跳过脚本，用推理完成，标 `uncertainty` |
+| 两组独立连续 | 两组正态筛查未拒绝 + 方差齐 | Student t |
+| 两组独立连续 | 正态 + 方差不齐/齐性不可用 | Welch t |
+| 两组独立连续 | 至少一组拒绝正态 | Mann–Whitney U |
+| 两组配对连续 | **配对差值**正态 | paired t |
+| 两组配对连续 | **配对差值**拒绝正态 | Wilcoxon signed-rank |
+| ≥3 组独立连续 | 正态 + 方差齐 | one-way ANOVA，df1/df2 |
+| ≥3 组独立连续 | 正态 + 方差不齐/齐性不可用 | Welch ANOVA，df1/df2 |
+| ≥3 组独立连续 | 至少一组拒绝正态 | Kruskal–Wallis |
+| 分类×分类 | 期望频数充分 | Pearson χ²；2×2 稀疏可 Fisher |
+| 连续相关 auto | 两边际正态筛查未拒绝，并看散点 | Pearson r |
+| 连续/序数相关 auto | 至少一边际拒绝正态 | Spearman ρ |
 
-## 输出前硬门（写完 result.json 必查，缺一即 partial）
+边际 Shapiro 不能证明双变量正态，Pearson 仍需散点图检查线性、异常点和影响点。三组重复测量/Friedman/重复测量 ANOVA 当前脚本不自动实现，不能把重复测量拆成独立组；需要额外设计与方法时标 manual_review，而不是硬套。
 
-1. **逐字段核验**：`output_contract` 必填顶层字段不得缺失；`uncertainty`/`unreported`/`conflicts`/`change_log`/`warnings`/`limitations` 等诊断字段可用 `[]` 或 `{}` 表示无发现，其他核心结果字段不得为 `null`、空串、空数组或空对象。无法提供时由 `finalize` 写 `partial` 与原因，不能用占位符冒充成功。
-2. **假设先行**：连续结局的组间比较前，已做并记录正态性 + 方差齐性检验。
-3. **方法匹配**：检验方法与分布、组数、配对/独立、方差齐性匹配（见选择表）。
-4. **效应量 + CI**：关键结论有效应量、大小判定、置信区间，不止 p 值。
-5. **多重比较校正**：多组两两比较已校正并写明方法。
-6. **口径与证据**：每个统计量有单位/口径说明，能由代码复算。
-7. **诚实解释**：区分统计显著与实际意义；缺失/异常/重复/失败不静默。
-8. **脚本失败不阻塞**：脚本不可用时用推理完成，绝不空输出。
+配对每个 pair_id 必须在两条件各出现一次；重复 pair_id/group、缺组、缺 pair_id 都报错。仅完整配对进入检验，排除配对及 source rows 可追溯。
 
-## 自查清单（写 result.json 前逐项核对）
+## 效应量、CI 与主/事后检验口径
 
-- [ ] 读了 `case.json`、`task.md`、数据字典，用的是真实数据路径。
-- [ ] 缺失/异常/重复已识别并记录，无静默删除或插补。
-- [ ] 描述统计含 n、中心、离散、分位数、形态，标口径与单位。
-- [ ] 正态性、方差齐性假设已检验并记录 p 值。
-- [ ] 检验方法与设计匹配；三组没用 t 检验；非正态小样本没套参数法。
-- [ ] 效应量、置信区间、多重比较校正齐全。
-- [ ] 结论区分统计显著与实际意义，不确定性与人工确认项写明。
-- [ ] `result.json` 含 `case_id`，字段与 `output_contract` 一致，状态诚实。
+| 主方法 | 主效应量与方向 | CI |
+|---|---|---|
+| Student/Welch t | Hedges' g（同时保留 Cohen's d）；另报 A−B 均值差 | g 的正态近似；均值差用实际 df 的 t 逆 CDF |
+| Mann–Whitney | **rank-biserial = 2×U1/(n1×n2)−1**，正值表示 A 倾向大于 B；不得主报 Hedges g | 组内重抽样 percentile bootstrap |
+| paired t | Cohen's dz = mean(diff)/SD(diff) | dz 正态近似；均值差 t CI |
+| Wilcoxon | matched-pairs rank-biserial（非零差值符号秩）；保留 dz 作补充 | 按配对整体 bootstrap |
+| ANOVA/Welch ANOVA | eta-squared，注明普通方差分解口径 | 组内 bootstrap |
+| Kruskal–Wallis | **epsilon-squared = (H−k+1)/(N−k)**；不得主报 eta² | 组内 bootstrap |
+| Pearson/Spearman | r/ρ | Fisher z 正态近似；完全相关时区间不可用须说明 |
+| 分类关联 | Cramér's V，由未 Yates 校正 Pearson χ² 算 | 不把 Fisher odds ratio 当 V |
+
+Bootstrap 固定 `seed=20250308`、默认 1000 次，输出有效重复数和 CI 方法。效应量大小阈值仅是通用启发式，实际意义还需领域阈值。CI 是估计量的不确定范围，**不是个体取值范围**；非参数检验的均值差栏为空时，不得把参数均值 CI 冒充秩检验区间。
+
+事后检验必须与主结果绑定：
+
+- 主检验 `test=unavailable`、p=null 或非有限：posthoc `status=unavailable`、`results=[]`，不调用两两计算。
+- 仅两组：posthoc not_applicable。
+- 标准 one-way ANOVA：Tukey HSD 可用；依赖不可用时 auto 可明确记录后回退 Holm，不能因显著性换方法。
+- **Welch ANOVA + Tukey 不适用**；选择 Welch pairwise + Holm/Bonferroni。
+- Kruskal–Wallis：选择 Mann–Whitney pairwise + Holm/Bonferroni，两两效应量仍为 rank-biserial；不得回退为 Welch t 或 Tukey。
+- 输出原始 p、调整后 p、校正族数量和主检验名称；非有限 pairwise p 不进入校正。
+
+## 结果解释与最终 JSON
+
+字段名首先服从 `case.json.output_contract`，通常至少提供：
+
+- `case_id`（finalize 强制从案例原样复制）、合法 `status/status_reason`；
+- `data_summary`：来源、哈希、行列、字段、表和 SQL；
+- `data_preparation`：缺失、候选异常/重复、排除与 change_log，区分“已执行”与“仅候选”；
+- `descriptive_stats`、`assumption_checks`、`inference`、`effect_size`、`confidence_intervals`；
+- `multiple_comparison`（不适用也写明原因）、`interpretation`；
+- `charts`：真实 path、类型、变量、选择理由、bytes、SHA-256；
+- `evidence`：每个主数字对应脚本命令/中间文件/来源；`runtime` 记录 Python、SciPy、SQLite、bootstrap seed；
+- `uncertainty/unreported/conflicts/change_log`：无发现可用空数组，核心结果不能用 null/空对象敷衍。
+
+解释应写：“在 α=0.05 下拒绝/不拒绝原假设”，不能说“证明有效”或“证明相等”。同时说明效应方向、大小、CI、假设、排除数量、多重校正与剩余不确定性；统计显著不等于实际重要，不显著也不等于等效。
+
+## finalize 硬门与失败处理
+
+`finalize` 检查契约必填字段、必需产物、合法状态、写后重读，并额外拒绝：
+
+1. 主检验标 unavailable 却声称成功，或给出具体检验名却没有有限 p；
+2. Mann–Whitney 主效应不是 rank-biserial，或 Kruskal–Wallis 主效应不是 epsilon²；
+3. 主检验不可用却存在 posthoc p；
+4. Welch ANOVA/Kruskal–Wallis 后交付 Tukey p；
+5. charts 只有选择建议而没有真实路径，或文件缺失/为空/bytes/SHA-256 不匹配。
+
+这些问题会写 `partial` 和具体 `status_reason`。样本不足、零方差、非有限结果、假设不可用、字段单位不明、查询失败分别说明，不默认 success。预算紧张时先 execute 留下诚实 partial，再补字段重跑；不得空输出或编造软件状态。
+
+## 自查与本地验证
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+测试使用临时小型 CSV/SQLite 的真实 CLI、真实 PNG、已知统计值和 mocked SciPy 假设分支；不在 Skill 中预置正式案例答案。提交运行环境以 scientific-python 实际版本为准，不安装额外包。

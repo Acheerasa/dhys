@@ -2,21 +2,25 @@
 
 ## 好任务
 
-统计分析的错误常来自口径与设计，而不只是计算：相关变量分别删缺失会造成行错位，配对数据按数组顺序 `zip` 会配错样本，三组比较误用两样本检验，非方矩阵被强行压成方阵，效应量与置信区间口径不一致。可复核的 Skill 必须同时给出方法选择依据、统计量、效应量、区间和排除记录。
+科研统计最常见的高影响错误不是“少一种方法”，而是流程断链和口径错配：Agent 算完诊断却忘记生成 result.json；主检验失败仍继续给事后 p；Mann–Whitney 错配 Hedges g、Kruskal–Wallis 错配 eta²；Welch ANOVA 后机械接 Tukey；相关变量分别删缺失造成错位；配对按数组顺序 zip；报告只有图表建议而没有文件；SQLite 数字无法追溯到表、SQL、字段类型和单位来源。
+
+本作品针对这些系统性缺口，把数据审计、设计匹配、效应量与 CI、真实图表、来源证据和最终契约收束做成同一可运行路径。
 
 ## 好作品
 
 **Skill：`statistical-analysis`**
 
-- 输入：数据表或 SQLite、数据字典、`case.json` 与 `task.md`；先确定字段语义、单位和研究设计。
-- 描述与推断：输出 n、缺失、中心位置、离散程度、分位数和分布形态；正态性与方差齐性状态区分 `supports/rejects/unavailable`，不可用不解释为拒绝正态。
-- 设计匹配：支持 Student/Welch t、配对 t/Wilcoxon、ANOVA/Welch ANOVA、Kruskal-Wallis、Pearson/Spearman 和分类检验；配对命令必须提供并校验 `pair_id`，相关分析使用联合 complete-case。
-- 效应量与区间：报告 Hedges' g、Cohen's dz、η²、Cramér's V 及相应区间；t 临界值按实际自由度计算，卡方与 F 使用正确上尾分布。
-- 多重比较：提供 Tukey HSD（依赖可用时）及 Holm/Bonferroni；不可用比较保留 `null`，不伪造数值。
-- 收束：普通诊断只写中间结果；只有 `finalize` 根据草稿、契约和真实产物写 `result.json`，状态必须显式且合法。
+- **一键完成与分步兼容**：`execute = run + finalize`，即使主分析不可用也尽量留下诚实 partial；`run/read-table/read-db/describe/compare/posthoc/correlate/categorical/chart/finalize` 仍可独立调用。
+- **真实来源与质量审计**：CSV/SQLite 来源 SHA-256、字段 declared/inferred/storage 类型、实际 SQL、行列数；缺失、不可解析、IQR 异常候选和完全重复候选均保留记录，不静默删除或插补，单位回到数据字典确认。
+- **设计与假设匹配**：独立/配对严格分流，配对校验 pair_id；SciPy 分支执行 Shapiro/Levene，unavailable 不解释为非正态；相关 auto 结合假设与散点图。
+- **口径一致的效应量与 CI**：Mann–Whitney 主报有方向 rank-biserial，Kruskal–Wallis 主报 epsilon²；Wilcoxon 使用 matched-pairs rank-biserial；参数方法保留 Hedges g/dz、均值差及相应区间。Bootstrap 固定种子并记录重复数。
+- **主检验绑定 posthoc**：主检验不可用则不产生两两 p；Welch ANOVA/Kruskal–Wallis 禁止 Tukey；Kruskal 的两两比较使用 Mann–Whitney+Holm/Bonferroni，而非 Welch t。
+- **真实图表和硬门收束**：生成 PNG、bytes、SHA-256、选择理由与版本；finalize 重读校验图表、契约、状态及关键统计口径，写后再读回 result.json。
+
+最小输入、调用和明确标注的示意输出见 `SKILL.md`；详细公式与禁忌见 `references/statistical-reference.md`。
 
 ## 好效果
 
-本地回归测试共 16 项：14 项通过，2 项因当前环境无 SciPy 而跳过。已用公开参考值核验卡方上尾、F 上尾和 t 临界值，并覆盖联合 complete-case、配对身份、Welch ANOVA、非方列联表、Cramér's V、Holm/Bonferroni、契约与状态校验。SciPy 参考对照和 Tukey 集成仍需在具备相应依赖的运行时执行。
+本地回归共 29 项：27 项通过，2 项因当前环境没有 SciPy 而跳过真实 SciPy 数值对照；SciPy 可用时的假设选择、Welch、配对、Mann–Whitney、Kruskal 和 posthoc 分支另由 mocked 测试覆盖。测试包含已知分布尾概率/效应量数值、联合 complete-case、配对身份、主检验不可用硬门、Welch+Tukey 禁忌，以及临时小型 CSV/SQLite/PNG 的真实 CLI 和 execute+finalize 落盘验证。
 
-本说明只记录本地验证，不代表平台固定案例成绩。
+这些记录只说明本地验证范围，不代表平台固定案例成绩，也不预置 Concrete/Iris/Wine 正式答案。

@@ -15,7 +15,7 @@ python /skills/weekly-skill/scripts/deckedit.py build --outline /app/work/outlin
 # 可选：--template /input/template.pptx
 ```
 
-outline 使用 `pages`；每页支持 `title`、`points` 或 `body`、`notes`、`images`，以及真实 `layout` 名称或零基整数 `layout_index`。图片路径相对 outline；缺图进入 `deviations` 且不得 `ok`。默认布局按真实标题/正文占位符选择并记录依据，不固定索引。本页有图片时，placeholder 和 fallback 正文都显式调整到左侧内容框，图片在右侧网格；fix 写入 `geometry_fixes`/正文 `geometry_fix`。build 保存后重开核对内容、图片数、实际 EMU 几何和正文—图片无重叠，重叠/几何缺失进入 `deviations`。只写 deck/report，不写 `result.json`；明确 `ok=false` 时报告仍落盘、CLI 返回 1。之后仍须 snapshot/diff、渲染核验和 finalize。运行时缺依赖可由 Agent 按环境权限执行 `python -m pip install python-pptx` 后重试，脚本不自动安装；本地测试环境未安装该依赖，集成测试会 skip。
+outline 使用 `pages`；每页支持 `title`、`points` 或 `body`、`notes`、`images`，以及真实 `layout` 名称或零基整数 `layout_index`。build 语法允许 notes 为空，但最终 success 要求每页非空 notes，且 evidence_map 必须覆盖每个 1 基页码并有非空 source/sources。图片路径相对 outline；缺图进入 `deviations` 且不得 `ok`。默认布局按真实标题/正文占位符选择并记录依据，不固定索引。本页有图片时，placeholder 和 fallback 正文都显式调整到左侧内容框，图片在右侧网格；fix 写入 `geometry_fixes`/正文 `geometry_fix`。build 保存后重开核对内容、图片数、实际 EMU 几何和正文—图片无重叠，重叠/几何缺失进入 `deviations`。只写 deck/report，不写 `result.json`；明确 `ok=false` 时报告仍落盘、CLI 返回 1。之后仍须 snapshot/diff、渲染核验和 finalize。运行时缺依赖可由 Agent 按环境权限执行 `python -m pip install python-pptx` 后重试，脚本不自动安装；本地测试环境未安装该依赖，集成测试会 skip。
 
 ## 2. 内容编辑（压缩/扩写/换受众/换语言）
 
@@ -54,7 +54,7 @@ outline 使用 `pages`；每页支持 `title`、`points` 或 `body`、`notes`、
 - 用模板占位符/字号层级/配色/页脚；长标题换行精简（保留术语）。
 - office-renderer 导出 PDF/PNG 检查字体/溢出/裁切/项目符号。
 - 源 PPTX 逐页可编辑，不整页渲染成图。
-- `verify-artifacts` 的 PDF 页数优先使用已有 `pypdf`，再试 `PyMuPDF(fitz)`、`pdfinfo`；最后才扫描未压缩 `/Type /Page`，并在 `page_count_limitation` 标明压缩对象流限制。找不到页对象必须失败，不把 0 当有效页数；实现自包含，不运行时导入其他 Skill。
+- `verify-artifacts` 拒绝零页 PPTX 和悬空 notesSlide relationship；标准库 notes 提取排除页码等非正文占位符。PNG 完整检查 chunk 边界/CRC/IHDR/IDAT/IEND，截断或坏 CRC 不算有效。PDF 页数优先使用已有 `pypdf`，再试 `PyMuPDF(fitz)`、`pdfinfo`；最后才扫描未压缩 `/Type /Page`，并在 `page_count_limitation` 标明压缩对象流限制。找不到页对象必须失败，不把 0 当有效页数；实现自包含，不运行时导入其他 Skill。
 - `build/apply/verify-artifacts` 明确 `ok=false` 时仍写指定报告并返回 1；均不得写 `result.json`。`finalize` 的 partial 写盘语义保持不变。
 
 ## 6. 常见失败（必须避免）

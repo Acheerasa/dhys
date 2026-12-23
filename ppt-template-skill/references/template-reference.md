@@ -14,7 +14,7 @@
 ## 2. 版式约束（版心/溢出/阶梯）
 
 - 内容定位在固定版心，对齐统一。
-- 溢出：换行或精简（保留术语），不把字号压到不可读（正文 ≥ 可读下限）。
+- 标题/正文启用换行与 OOXML `normAutofit`，避免沿用 `noAutofit` 静默溢出；自动适配不证明可读字号，仍须检查真实渲染，不用字符数启发式误杀合理页面。
 - 字号阶梯：标题/小节/正文/注释（如 28/20/16/12），全册一致。
 - 多图并排均分，等宽等高，统一间距。
 
@@ -37,7 +37,10 @@
 - 页脚/页码/标题位置/留白/字号层级按 `(layout, role)` 分组统一；同组首页是基线，不要求封面、章节和内容页共用同一基线，也不只修封面前三页。
 - 逐页校验继承关系、字体、图号、占位符；shape 边界只检查 slide 自身顶层 shape，不混入 master/layout 装饰。边界容差 12700 EMU，负尺寸或超容差越界必须记 issue。
 - 图片可读时比较声明宽高比与 crop 后原生宽高比（相对容差 1%）；适配报告的 contain/fill 记录用于标识有意 crop，疑似拉伸不能被自报字段覆盖。
+- 表格与所有自动图片在有表格时共享网格；仅对适配报告描述的生成页硬查超过 12700 EMU 的表格/图片交叠，独立盘点原 deck 时不猜测 intentional overlay。
+- 显式任务页数和 source/expectations 页数分别核对。PDF 无解析器的回退只数未压缩页对象字典，排除 stream；PNG 逐 chunk 核对结构、边界与 CRC。
 - 导出比对 PDF/PNG 与 pptx 一致性，记录字体替换/图片丢失/备注错位。
+- 最短路径使用 `execute`：自动生成含 mapping/source/template/adaptation_report 的 draft，串接 adapt/verify/finalize；渲染前缺导出件会 honest partial，真实渲染后原命令重跑。`result.json` 仍只由 finalize 写入。
 - `finalize` 始终要求真实 PPTX，并直接调用 `verify-artifacts` 复验 draft 声明的 PPTX/PDF/PNG、覆盖内联 verification；正常路径先写结果并完整重读比较，一致后才写入 `finalization.reread_verified=true`，再写最终版本并再次完整重读比较。
 
 ## 6. 常见失败（必须避免）
