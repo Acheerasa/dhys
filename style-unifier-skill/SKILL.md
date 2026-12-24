@@ -57,7 +57,7 @@ python /skills/weekly-skill/scripts/style.py audit \
 
 1. **读边界**：读 `case.json`/`task.md`，列出图稿清单、每个对象及其科学含义、可用素材清单、参考样式要求、`output_contract`。
 2. **提炼样式配置**：把散落的视觉要求固化成一份 `style.json`（见「样式配置结构」），作为唯一事实来源；来源定位写进 `style.json` 的 `source`。
-3. **建素材映射**：对象 → 素材/图元 一一对应（`asset_map`）；同一对象在整个系列只用同一素材、同一颜色、同一尺寸；素材缺的标 `uncertainty`。
+3. **建素材映射**：对象 → 默认素材/图元与语义角色（`asset_map`）；同一对象跨图默认复用同一素材、颜色、尺寸。只有 case 明确允许阶段变化时，才在对应 mapping entry 写 `exceptions`（精确到 stage，并写理由）；素材缺的标 `uncertainty`。
 4. **逐图生成/改绘**：对每张图，读取其**科学内容、布局朝向、节点数量**并原样保留；只替换/统一画法、图标、配色、字体，不增删对象、不改结构。
 5. **导出并标注**：可编辑 SVG + PNG 预览（每张图都出）；SVG 里字体用 `font-family` 指定，颜色用样式配置的 hex。根元素写 `data-figure-id`、`data-style-id`、`data-orientation`；每个科学节点用唯一 `data-node-id`，指定对象写 `data-object` 与实际 `data-asset`。这些只加机器可审计元数据，不改科学内容。
 6. **读图复核 + 机器检查**：逐图读图核对科学内容、布局、指定对象/素材数量，把结果写入每图 `visual_review`；再以 `execute` 检查真实文件、SVG/PNG、素材引用、基线节点数/朝向和 output_contract。
@@ -72,14 +72,21 @@ python /skills/weekly-skill/scripts/style.py audit \
   "palette": {
     "background": "#FFFFFF",
     "text": "#000000",
-    "series": ["#0072B2", "#E69F00", "#009E73", "#D55E00", "#CC79A7"]
+    "series": ["#0072B2", "#E69F00", "#009E73", "#D55E00", "#CC79A7"],
+    "roles": {"primary": "#0072B2", "secondary": "#E69F00"}
   },
-  "font": {"family": "Arial", "title_pt": 12, "label_pt": 10, "tick_pt": 8},
+  "font": {
+    "family": "Arial", "title_pt": 12, "label_pt": 10, "tick_pt": 8,
+    "roles": {"label": {"family": "Arial", "size_pt": 10}}
+  },
   "stroke": {"width": 1.5, "corner": "round", "dash": []},
   "node": {"shape": "circle", "fill": "#0072B2", "stroke": "#000000", "size": 8},
-  "asset_map": {"对象A": "assets/icon-A.svg", "对象B": "assets/icon-B.svg"},
+  "asset_map": {
+    "对象A": {"asset": "assets/icon-A.svg#icon", "roles": {"palette": "primary", "font": "label"}},
+    "对象B": "assets/icon-B.svg"
+  },
   "rules": [
-    "同一对象 → 同一素材、同一颜色、同一尺寸，贯穿全系列",
+    "同一对象默认复用同一素材与语义角色；阶段变化只使用显式 exceptions",
     "字体统一：标题 12pt / 标注 10pt / 刻度 8pt，family Arial",
     "描边 1.5、圆角；连续量色标用感知均匀色（避免彩虹色）",
     "配色色盲安全（Okabe-Ito 或等价）并做灰度检查",
@@ -90,14 +97,16 @@ python /skills/weekly-skill/scripts/style.py audit \
 
 - **palette 必须用 hex**（可精确比对），不写「蓝色/深蓝」等模糊词。
 - **font 必须指定 family 与字号**；中文/特殊符号用 `font-discovery` 定位可用字体。
-- **asset_map 必须一一对应**：同一对象绝不用两个素材；同一素材可被多个对象用。
+- **asset_map 默认一一对应**：同一对象默认只用一个素材；同一素材可被多个对象用。合法的阶段性替代只能写入该对象的 stage `exceptions`，不得另建同 object 的冲突 mapping。
+- `palette.roles` 是语义角色名 → 真实 hex；`font.roles` 是角色名 → 真实 `family` + 正数 `size_pt`。对象在 `style.asset_map` 或独立 `asset_map.json` 声明 `roles` 后，审计会核对引用存在、跨 stage 默认一致，并核对 SVG 上的实际 `fill` / `font-family` / `font-size`。
+- 机器可识别的 canonical 字段以 `references/consistency-schema.json` 为准；不要自造 role 别名或把 exception 写成全局替换。
 - `rules` 是可执行的检查点，不是空话；每条能逐图核对。
 
 ## 素材映射规则
 
 - 素材来源：优先用 case 提供的素材；若 Skill 包内提供模板图元（`.svg`，纯文本合法），写明路径。
-- **对象 → 素材** 一一对应；颜色、尺寸、线型随对象固定，跨图不变。
-- 素材复用：同一对象在系列中出现 N 次，都用同一个素材文件/图元标识，不用近似替代。
+- **对象 → 默认素材** 一一对应；颜色、尺寸、线型随对象固定，跨图不变。不同阶段确有合法变化时，只在该 stage 的 exception 覆盖明确列出的 `asset`/`roles`，其余规则继续继承默认值。
+- 素材复用：同一对象在系列中出现 N 次，未列 exception 的 stage 都用同一个素材文件/图元标识，不用近似替代。
 - 素材缺失或对象无对应素材：标 `uncertainty`，不自行创造新对象或猜测科学含义。
 
 ## 生图模型调用（改绘/生成系列图）
@@ -121,8 +130,8 @@ python /skills/weekly-skill/scripts/style.py audit \
 
 ## 一致性检查表（出图前逐图核对）
 
-- [ ] 同对象 → 同素材（asset_map 一一对应，无近似替代）。
-- [ ] 同对象 → 同颜色（hex 逐位一致，无近似色）。
+- [ ] 同对象 → 默认同素材；任何不同阶段素材都有精确 stage exception 与理由，无近似替代。
+- [ ] 同对象 → 默认同语义角色/颜色（hex 逐位一致）；exception 只覆盖明确声明的 stage/role。
 - [ ] 字体 family + 字号与 `font` 一致。
 - [ ] 描边宽度/圆角/线型与 `stroke` 一致。
 - [ ] 节点数量、布局朝向、连接关系与原图一致。
@@ -138,13 +147,34 @@ python /skills/weekly-skill/scripts/style.py audit \
 ```json
 {
   "style_config": "style.json",
-  "mapping": [
-    {"object": "对象A", "asset": "assets/icon-A.svg#icon", "stages": {"fig1": 2, "fig2": 1}}
-  ]
+  "mapping": [{
+    "object": "对象A",
+    "asset": "assets/icon-A.svg#icon",
+    "stages": {"fig1": 2, "fig2": 1},
+    "roles": {"palette": "primary", "font": "label"},
+    "exceptions": [{
+      "stage": "fig2",
+      "asset": "assets/icon-A-alternate.svg#icon",
+      "roles": {"palette": "secondary"},
+      "reason": "case 明确要求 fig2 使用阶段特定的替代图标"
+    }]
+  }]
 }
 ```
 
-`style.json` 的 `asset_map` 对同一对象必须指向同一素材，例如 `"对象A": "assets/icon-A.svg#icon"`。输出 SVG 的对应元素写 `data-object="对象A"`、`data-asset="assets/icon-A.svg#icon"`；素材实际通过 `<use href=...>` 或 `<image href=...>` 引用时，本地目标也必须存在。
+上例同时展示了默认复用与**可选的**显式例外：没有合法阶段变化时删除整个 `exceptions` 字段；只有角色变化时可省略 exception 的 `asset`，只有素材变化时可省略其 `roles`。`stage` 必须已列入 `stages`，`reason` 必填；同一 object/stage 不得重复 exception。例外只能覆盖该 stage 的 `asset` 与 `roles`，**不能覆盖对象数量、baseline node count 或 orientation**，也不改变其他 stage。
+
+`style.json` 的 `asset_map` 保存默认素材/角色，独立 mapping 的默认 `asset` 必须与它一致；exception 不反向篡改全局默认。mapping/style 未声明 `roles` 且 SVG 也无 role 标记时，可选角色检查不触发；一旦在配置或 SVG 中提供角色，`primary`/`label` 等引用必须真实存在于 `style.palette.roles`/`style.font.roles`，两处默认声明不得冲突。即使只在 SVG 提供角色，同对象跨 stage 的不同 role 也会被检出，合法变化仍须写 exception。canonical schema 见 `references/consistency-schema.json`。
+
+输出 SVG 的每个对应元素写 `data-object`、`data-asset`；启用角色时还写 `data-palette-role`、`data-font-role` 及直接可审计的实际值（不要用脚本猜测 CSS 继承）：
+
+```xml
+<g data-node-id="n1" data-object="对象A" data-asset="assets/icon-A.svg#icon"
+   data-palette-role="primary" data-font-role="label"
+   fill="#0072B2" font-family="Arial" font-size="10pt">...</g>
+```
+
+审计按 object + stage 取默认/exception 期望值，核对素材文件与 fragment、角色引用、role 对应的 hex/字体/字号及实际 SVG 属性。同 object/stage 内多个值或未声明的跨图漂移会报具体 `figure/object[occurrence]` 位置并收束为 `partial`。素材实际通过 `<use href=...>` 或 `<image href=...>` 引用时，本地目标也必须存在。
 
 ### 2. delivery.json（result 草稿 + 可复核基线 + 视觉复核）
 
@@ -183,7 +213,7 @@ python /skills/weekly-skill/scripts/style.py execute \
 
 通过才返回 0 并写 `status=success`；任何硬门失败都返回 1、写 `status=partial` 和具体 `status_reason`。即使 manifest 损坏，也尽力留下带正确 `case_id` 的 `result.json` 和审计报告。随后可运行 `audit` 独立复查。
 
-机器硬门包括：`case_id` 原样匹配；`output_contract.required`/`required_fields`/JSON Schema `properties`/`fields` 与 `required_artifacts`；文件真实非空且交付路径位于 output；SVG XML 可解析且含矢量/文本而非仅栅格；PNG signature/IHDR/IDAT/IEND、CRC、zlib 与 scanline 可解析；素材文件和 fragment、SVG 本地 href、style↔mapping 一致；唯一节点标记、节点数、朝向、stage/对象数量；视觉复核声明完整。机器报告通过不等于视觉审美或科学真实性被自动证明。
+机器硬门包括：`case_id` 原样匹配；`output_contract.required`/`required_fields`/JSON Schema `properties`/`fields` 与 `required_artifacts`；文件真实非空且交付路径位于 output；SVG XML 可解析且含矢量/文本而非仅栅格；PNG signature/IHDR/IDAT/IEND、CRC、zlib 与 scanline 可解析；素材文件和 fragment、SVG 本地 href、style↔mapping 一致；可选语义角色引用及其真实 hex/字体值、默认跨图一致性与精确 stage exception；唯一节点标记、节点数、朝向、stage/对象数量；视觉复核声明完整。机器报告通过不等于视觉审美或科学真实性被自动证明。
 
 ## 输出契约（result.json）
 
@@ -239,7 +269,7 @@ python /skills/weekly-skill/scripts/style.py execute \
 ## 输出前硬门（缺一即 partial）
 
 1. **样式配置唯一**：`style.json` 存在且配色为 hex、字体有 family/字号、有 asset_map 与 rules。
-2. **素材用对**：指定对象用了指定素材，一一对应，无近似替代。
+2. **素材用对**：指定对象使用默认指定素材或有理由的 stage exception，无近似替代。
 3. **风格统一**：系列图配色/字体/描边/图标与 `style.json` 一致（逐图核对）。
 4. **内容保留**：节点数量、布局朝向、科学内容未篡改。
 5. **图件交付**：每张图有可编辑 SVG + PNG 预览。
@@ -251,7 +281,7 @@ python /skills/weekly-skill/scripts/style.py execute \
 
 - [ ] 读了 `case.json`、`task.md`、素材与参考图，对象科学含义与素材清单清楚。
 - [ ] `style.json` 配色为 hex、字体明确、asset_map 一一对应、rules 可执行。
-- [ ] 同对象同素材同色同尺寸，贯穿全系列。
+- [ ] 同对象默认同素材/角色/颜色/尺寸；合法阶段差异均有精确 exception，数量/node count/orientation 未被 exception 改写。
 - [ ] 节点数量、布局朝向、科学内容与原图一致。
 - [ ] 每张图有可编辑 SVG + PNG 预览。
 - [ ] 色盲安全 + 灰度可辨；中文/特殊符号字体已定位。

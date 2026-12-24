@@ -26,6 +26,22 @@ def write_json(path, value):
     Path(path).write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
 
 
+def valid_outline(title="方法在指定数据集上降低误差", notes=None):
+    return {
+        "narrative": {
+            "question": "Q", "method": "M", "evidence": ["E"],
+            "conclusion": "C", "limitations": "L",
+        },
+        "pages": [{
+            "page": 1, "title": title,
+            "points": ["误差下降 2%", "保留全部对照"],
+            "notes": notes or "过渡：解释基线选择；强调：适用边界；补充：说明置信区间。",
+            "source": {"type": "section", "ref": "Sec. 2", "page": 3},
+            "figure_refs": [],
+        }],
+    }
+
+
 def make_pdf(path, pages):
     objects = [
         f"{index + 1} 0 obj\n<< /Type /Page /Parent 99 0 R >>\nendobj\n".encode()
@@ -57,20 +73,41 @@ def make_pptx(path, notes=True):
  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
 </Relationships>"""
+    group = """<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+ <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>
+ <a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>"""
+    shape = """<p:sp><p:nvSpPr><p:cNvPr id="2" name="Text"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+ <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></a:xfrm>
+ <a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+ <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"""
     slide1 = """<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>
- <p:sp><p:txBody><a:p><a:r><a:t>标题一</a:t></a:r></a:p></p:txBody></p:sp>
- </p:spTree></p:cSld></p:sld>"""
+ """ + group + shape.format(text="标题一") + """
+ </p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"""
     slide2 = slide1.replace("标题一", "标题二")
     slide1_rels = """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
 </Relationships>"""
+    notes_shape = shape.replace("<p:nvPr/>", '<p:nvPr><p:ph type="body" idx="1"/></p:nvPr>')
     notes_xml = """<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>
- <p:sp><p:txBody><a:p><a:r><a:t>第一页备注</a:t></a:r></a:p></p:txBody></p:sp>
+ """ + group + notes_shape.format(text="第一页备注") + """
  </p:spTree></p:cSld></p:notes>"""
+    root_rels = """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+ <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"""
+    content_types = """<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+ <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+ <Default Extension="xml" ContentType="application/xml"/>
+ <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+ <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+ <Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+""" + (""" <Override PartName="/ppt/notesSlides/notesSlide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>
+ <Override PartName="/ppt/notesSlides/notesSlide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>
+""" if notes else "") + "</Types>"
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("[Content_Types].xml", "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'/>")
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", root_rels)
         archive.writestr("ppt/presentation.xml", presentation)
         archive.writestr("ppt/_rels/presentation.xml.rels", rels)
         archive.writestr("ppt/slides/slide1.xml", slide1)
@@ -111,6 +148,53 @@ class DeckUnitTests(unittest.TestCase):
         self.assertFalse(result["valid"])
         for field in ("question", "method", "evidence", "conclusion", "limitations"):
             self.assertTrue(any(field in issue for issue in result["issues"]))
+
+    def test_generic_titles_require_claims_except_explicit_cover_section(self):
+        for title in ("方法", "结果", "讨论", "结论", "Methods", "Results"):
+            with self.subTest(title=title):
+                outline = valid_outline(title=title)
+                validated = deck.validate_outline(outline)
+                checked = deck.check_outline(outline, {"figures": [], "tables": []})
+                self.assertFalse(validated["valid"])
+                self.assertFalse(checked["consistent"])
+                self.assertIn("页级主张", "；".join(validated["issues"] + checked["problems"]))
+        for role in ("cover", "section"):
+            with self.subTest(role=role):
+                outline = valid_outline(title="Methods")
+                outline["pages"][0]["role"] = role
+                self.assertTrue(deck.validate_outline(outline)["valid"])
+                self.assertTrue(deck.check_outline(outline, {"figures": [], "tables": []})["consistent"])
+
+    def test_notes_cannot_be_an_incomplete_copy_of_visible_text(self):
+        for notes in ("误差下降", "误差下降 2%", "方法在指定数据集上降低误差\n保留全部对照", "强调：误差下降"):
+            with self.subTest(notes=notes):
+                outline = valid_outline(notes=notes)
+                self.assertFalse(deck.validate_outline(outline)["valid"])
+                checked = deck.check_outline(outline, {"figures": [], "tables": []})
+                self.assertFalse(checked["consistent"])
+                self.assertIn("不完整重复", "；".join(checked["problems"]))
+        good = valid_outline(notes="过渡：先解释基线；强调：误差下降 2% 仅限当前数据集；补充：说明置信区间。")
+        self.assertTrue(deck.validate_outline(good)["valid"])
+        self.assertTrue(deck.check_outline(good, {"figures": [], "tables": []})["consistent"])
+
+    def test_check_body_string_and_evidence_source_keep_figure_table_types_aligned(self):
+        outline = valid_outline()
+        page = outline["pages"][0]
+        page.pop("points")
+        page["body"] = "表1 给出全部对照结果"
+        page["figure_refs"] = ["图1"]
+        page["source"] = {"type": "figure", "ref": "图1", "page": 4}
+        paper = {"figures": ["图1"], "tables": ["表1"]}
+        wrong_body = deck.check_outline(outline, paper)
+        self.assertFalse(wrong_body["consistent"])
+        self.assertIn("图/表类型必须一致", "；".join(wrong_body["problems"]))
+        page["figure_refs"] = ["表1"]
+        page["source"] = {"type": "figure", "ref": "表1", "page": 4}
+        wrong_source = deck.check_outline(outline, paper)
+        self.assertFalse(wrong_source["consistent"])
+        self.assertIn("source.type=figure", "；".join(wrong_source["problems"]))
+        page["source"]["type"] = "table"
+        self.assertTrue(deck.check_outline(outline, paper)["consistent"])
 
     def test_evidence_distinguishes_figure_and_table_with_same_number(self):
         outline = {"pages": [{"page": 1, "figure_refs": ["图1", "表1"]}]}
@@ -366,12 +450,49 @@ class BuildIntegrationTests(unittest.TestCase):
         self.assertIn("过渡", report["pages"][0]["actual_notes"])
         self.assertEqual(report["pages"][0]["actual_image_count"], 1)
         self.assertTrue(Path(report["evidence_map"]).is_file())
+        # build 只生成待科学核验的映射；结构核验不能把它误当作 verified=true。
         verification = deck.verify_artifacts(
             self.root / "deck.pptx", expected_slides=1,
-            evidence_map=report["evidence_map"], require_notes=True, require_evidence=True,
+            evidence_map=report["evidence_map"], require_notes=True,
         )
         self.assertTrue(verification["ok"], verification["issues"])
         self.assertIn("过渡", verification["slides"][0]["notes"])
+        self.assertFalse(verification["evidence"]["scientific_accuracy_certified"])
+        pending = deck.verify_artifacts(
+            self.root / "deck.pptx", evidence_map=report["evidence_map"], require_evidence=True,
+        )
+        self.assertFalse(pending["ok"])
+        self.assertIn("verified 必须为 true", "；".join(pending["issues"]))
+
+    def test_saved_geometry_checks_content_bounds_and_allows_background(self):
+        from pptx import Presentation
+        make_png(self.root / "pixel.png")
+        prs = Presentation()
+        blank = next((layout for layout in prs.slide_layouts if not layout.placeholders), prs.slide_layouts[-1])
+        slide = prs.slides.add_slide(blank)
+        # 越界模板式背景不是本次正文/插图，不应误报。
+        slide.shapes.add_picture(
+            str(self.root / "pixel.png"), -5000, 0,
+            width=int(prs.slide_width) + 10000, height=int(prs.slide_height),
+        )
+        body = slide.shapes.add_textbox(-1, 100, 1000, 1000)
+        picture = slide.shapes.add_picture(
+            str(self.root / "pixel.png"), int(prs.slide_width) - 10, 100, width=100, height=100,
+        )
+        body_id, picture_id = int(body.shape_id), int(picture.shape_id)
+        path = self.root / "geometry.pptx"
+        prs.save(path)
+        reopened = Presentation(str(path))
+        expected = [{
+            "page": 1, "body_shape_id": body_id,
+            "images": [{"inserted": True, "shape_id": picture_id}],
+        }]
+        deviations = deck._content_geometry_deviations(reopened, expected)
+        self.assertEqual({item["kind"] for item in deviations}, {"body_out_of_bounds", "image_out_of_bounds"})
+        self.assertEqual(
+            deviations[0]["slide_size_emu"],
+            {"width": int(reopened.slide_width), "height": int(reopened.slide_height)},
+        )
 
     def test_template_examples_removed_and_layout_master_retained(self):
         from pptx import Presentation

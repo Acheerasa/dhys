@@ -25,7 +25,7 @@ import json
 import re
 import sys
 
-from contract import audit_delivery, execute
+from contract import audit_delivery, execute, style_issues
 
 
 def _utf8_stdio():
@@ -63,13 +63,17 @@ def init_style(style_id="G01-basic"):
     return {
         "style_id": style_id,
         "source": "default (Okabe-Ito colorblind-safe)",
-        "palette": {"background": "#FFFFFF", "text": "#000000", "series": OKABE_ITO[:5]},
-        "font": {"family": "Arial", "title_pt": 12, "label_pt": 10, "tick_pt": 8},
+        "palette": {"background": "#FFFFFF", "text": "#000000", "series": OKABE_ITO[:5],
+                    "roles": {"primary": "#0072B2", "secondary": "#E69F00"}},
+        "font": {"family": "Arial", "title_pt": 12, "label_pt": 10, "tick_pt": 8,
+                 "roles": {"title": {"family": "Arial", "size_pt": 12},
+                           "label": {"family": "Arial", "size_pt": 10},
+                           "tick": {"family": "Arial", "size_pt": 8}}},
         "stroke": {"width": 1.5, "corner": "round", "dash": []},
         "node": {"shape": "circle", "fill": "#0072B2", "stroke": "#000000", "size": 8},
         "asset_map": {},
         "rules": [
-            "同一对象 → 同一素材、同一颜色、同一尺寸，贯穿全系列",
+            "同一对象默认复用同一素材与语义角色；合法阶段变化必须写 asset_map.exceptions",
             "字体统一：标题 12pt / 标注 10pt / 刻度 8pt，family Arial",
             "描边 1.5、圆角；连续量色标用感知均匀色，避免彩虹色",
             "配色色盲安全（Okabe-Ito 或等价）并做灰度检查",
@@ -79,34 +83,10 @@ def init_style(style_id="G01-basic"):
 
 
 def validate_style(config):
-    issues = []
+    """Use the same schema as the delivery audit; no looser CLI-only guesses."""
     if not isinstance(config, dict):
         return ["config 不是对象"]
-    if not config.get("style_id"):
-        issues.append("缺少 style_id")
-    palette = config.get("palette", {})
-    series = palette.get("series", [])
-    if not series:
-        issues.append("palette.series 为空")
-    else:
-        bad = [c for c in series if not is_valid_hex(c)]
-        if bad:
-            issues.append(f"palette.series 含非 hex 颜色: {bad}")
-    for key in ("background", "text"):
-        if key in palette and not is_valid_hex(palette[key]):
-            issues.append(f"palette.{key} 非 hex: {palette[key]}")
-    font = config.get("font", {})
-    if not font.get("family"):
-        issues.append("font.family 缺失")
-    for k in ("title_pt", "label_pt", "tick_pt"):
-        if not isinstance(font.get(k), (int, float)):
-            issues.append(f"font.{k} 缺失或非数值")
-    if "asset_map" not in config:
-        issues.append("缺少 asset_map")
-    rules = config.get("rules", [])
-    if not rules:
-        issues.append("rules 为空")
-    return issues
+    return style_issues(config)
 
 
 def check_figure(config, fig):

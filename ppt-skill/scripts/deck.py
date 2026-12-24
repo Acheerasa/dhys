@@ -122,6 +122,10 @@ def validate_outline(outline, max_points=5, max_pages=20):
         title = page.get("title")
         if not isinstance(title, str) or not title.strip():
             issues.append(f"page {pid} 缺标题（主张）")
+        else:
+            generic_title = _generic_title_issue(page)
+            if generic_title:
+                issues.append(generic_title)
         points = page.get("points", page.get("body"))
         if isinstance(points, str):
             points = [points] if points.strip() else []
@@ -135,14 +139,74 @@ def validate_outline(outline, max_points=5, max_pages=20):
         if not isinstance(notes, str) or not notes.strip():
             issues.append(f"page {pid} 缺讲解备注")
         else:
-            visible = " ".join(([title] if isinstance(title, str) else []) + (points or []))
-            if _normalized_text(notes) and _normalized_text(notes) == _normalized_text(visible):
-                issues.append(f"page {pid} 备注完整重复页面文字")
+            visible_parts = ([title] if isinstance(title, str) else []) + _page_body_parts(page)
+            if _notes_repeat_visible_text(notes, visible_parts):
+                issues.append(f"page {pid} 备注完整或不完整重复页面文字")
     return {"valid": not issues, "issues": issues, "page_count": len(pages)}
 
 
 def _normalized_text(value):
     return re.sub(r"\W+", "", str(value), flags=re.UNICODE).casefold()
+
+
+def _page_body_parts(page):
+    """以 validate 相同规则取得正文，兼容 points/body 的字符串或数组。"""
+    if not isinstance(page, dict):
+        return []
+    body = page.get("points", page.get("body"))
+    if isinstance(body, str):
+        return [body] if body.strip() else []
+    if isinstance(body, list):
+        return [item for item in body if isinstance(item, str) and item.strip()]
+    return []
+
+
+_GENERIC_TITLES = {
+    _normalized_text(value) for value in (
+        "背景", "研究背景", "研究问题", "方法", "研究方法", "实验方法",
+        "结果", "实验结果", "讨论", "结论", "总结", "局限", "研究局限",
+        "Introduction", "Background", "Methods", "Methodology", "Results",
+        "Discussion", "Conclusion", "Conclusions", "Summary", "Limitations",
+    )
+}
+_SPEAKER_LABEL_RE = re.compile(
+    r"(?:过渡|强调点|强调|补充证据|补充|备注|transition|emphasis|backup)\s*[:：]",
+    re.IGNORECASE,
+)
+
+
+def _generic_title_issue(page):
+    title = page.get("title") if isinstance(page, dict) else None
+    role = page.get("role", "") if isinstance(page, dict) else ""
+    normalized_role = role.strip().casefold() if isinstance(role, str) else ""
+    if (
+        isinstance(title, str) and _normalized_text(title) in _GENERIC_TITLES
+        and normalized_role not in ("cover", "section")
+    ):
+        return f"page {page.get('page')} 标题「{title.strip()}」仅为空泛栏目名；请改为页级主张"
+    return None
+
+
+def _notes_repeat_visible_text(notes, visible_parts):
+    """识别整页或仅由标题/要点子集构成的备注，不误伤含新增讲解的合理重叠。"""
+    if not isinstance(notes, str) or not _normalized_text(notes):
+        return False
+    parts = [str(part) for part in visible_parts if str(part).strip()]
+    normalized_notes = _normalized_text(notes)
+    normalized_visible = _normalized_text(" ".join(parts))
+    if normalized_visible and normalized_notes in normalized_visible:
+        return True
+    # 去掉“过渡：/强调：”等空标签后，若剩余内容完全由页面片段组成，仍是不完整复制。
+    remaining = _normalized_text(_SPEAKER_LABEL_RE.sub("", notes))
+    if normalized_visible and remaining and remaining in normalized_visible:
+        return True
+    segments = sorted({_normalized_text(part) for part in parts if _normalized_text(part)}, key=len, reverse=True)
+    matched = False
+    for segment in segments:
+        if segment in remaining:
+            remaining = remaining.replace(segment, "")
+            matched = True
+    return matched and not remaining
 
 
 _REF_RE = re.compile(
@@ -183,23 +247,56 @@ def _paper_keys(values, kind):
     return result
 
 
+def _source_dicts(source):
+    if isinstance(source, dict):
+        yield source
+    elif isinstance(source, list):
+        for item in source:
+            yield from _source_dicts(item)
+
+
+def _explicit_source_kind(value):
+    normalized = _normalized_text(value)
+    if normalized in ("figure", "fig", "图"):
+        return "figure"
+    if normalized in ("table", "tab", "表"):
+        return "table"
+    return None
+
+
 def check_evidence(outline, paper):
     figures = _paper_keys(paper.get("figures", []), "figure")
     tables = _paper_keys(paper.get("tables", []), "table")
     problems = []
     for page in outline.get("pages", []):
+        pid = page.get("page")
         for raw in page.get("figure_refs", []) or []:
             canonical = _canonical_ref(raw)
             if not canonical:
-                problems.append(f"page {page.get('page')} 引用 {raw!r} 无法识别")
+                problems.append(f"page {pid} 引用 {raw!r} 无法识别")
                 continue
             known = tables if canonical[0] == "table" else figures
             if canonical not in known:
                 label = "表格" if canonical[0] == "table" else "图"
-                problems.append(f"page {page.get('page')} 引用 {raw} 不在论文{label}清单中")
+                problems.append(f"page {pid} 引用 {raw} 不在论文{label}清单中")
+        source = page.get("source")
+        for item in _source_dicts(source):
+            declared_kind = _explicit_source_kind(item.get("type", ""))
+            raw_ref = item.get("ref", item.get("id", item.get("label")))
+            canonical = _canonical_ref(raw_ref, declared_kind or "figure") if raw_ref not in (None, "") else None
+            if declared_kind and canonical and canonical[0] != declared_kind:
+                problems.append(
+                    f"page {pid} evidence source.type={declared_kind} 与 source.ref={raw_ref} 图表类型不一致"
+                )
+        # source 字符串/对象中的图表引用也按原类型核对，避免 source 绕过 figure_refs 检查。
+        for canonical in extract_refs(_source_text(source)):
+            known = tables if canonical[0] == "table" else figures
+            if canonical not in known:
+                label = "表格" if canonical[0] == "table" else "图"
+                problems.append(f"page {pid} evidence 来源引用 {canonical[0]}:{canonical[1]} 不在论文{label}清单中")
     return {
         "consistent": not problems,
-        "problems": problems,
+        "problems": list(dict.fromkeys(problems)),
         "paper_figures": sorted(number for kind, number in figures if kind == "figure"),
         "paper_tables": sorted(number for kind, number in tables if kind == "table"),
     }
@@ -209,23 +306,32 @@ def check_outline(outline, paper):
     problems = []
     seen_titles = set()
     for page in outline.get("pages", []):
+        if not isinstance(page, dict):
+            problems.append("check 遇到非对象页面")
+            continue
         pid = page.get("page")
         title = page.get("title", "")
+        generic_title = _generic_title_issue(page)
+        if generic_title:
+            problems.append(generic_title)
         if title in seen_titles:
             problems.append(f"page {pid} 标题「{title}」与前面重复")
         seen_titles.add(title)
-        body_refs = extract_refs(" ".join(str(x) for x in page.get("points", [])))
+        body_parts = _page_body_parts(page)
+        body_refs = extract_refs(" ".join(body_parts))
         declared = {
             ref for ref in (_canonical_ref(raw) for raw in page.get("figure_refs", []) or []) if ref
         }
         missing = body_refs - declared
         if missing:
             labels = sorted(f"{kind}:{number}" for kind, number in missing)
-            problems.append(f"page {pid} 正文引用 {labels} 未在 figure_refs 声明")
+            problems.append(f"page {pid} 正文引用 {labels} 未在 figure_refs 声明（图/表类型必须一致）")
+        if _notes_repeat_visible_text(page.get("notes", ""), [title] + body_parts):
+            problems.append(f"page {pid} 备注完整或不完整重复页面文字")
     evidence = check_evidence(outline, paper)
     return {
         "consistent": not problems and evidence["consistent"],
-        "problems": problems + evidence["problems"],
+        "problems": list(dict.fromkeys(problems + evidence["problems"])),
     }
 
 
@@ -452,6 +558,45 @@ def _inspect_presentation(prs):
     return {"slide_count": len(slides), "slides": slides}
 
 
+def _content_geometry_deviations(prs, expected):
+    """仅检查保存后页面正文/已插入图片；背景及 layout/master 不在范围内。"""
+    slide_width, slide_height = int(prs.slide_width), int(prs.slide_height)
+    deviations = []
+    for index, (slide, page) in enumerate(zip(prs.slides, expected), 1):
+        shapes = {}
+        for shape in slide.shapes:
+            try:
+                shapes[int(shape.shape_id)] = shape
+            except (AttributeError, TypeError, ValueError):
+                pass
+        targets = [("body", page.get("body_shape_id"))]
+        targets.extend(
+            ("image", image.get("shape_id")) for image in page.get("images", [])
+            if image.get("inserted") and image.get("shape_id") is not None
+        )
+        for kind, shape_id in targets:
+            shape = shapes.get(shape_id)
+            if shape is None:
+                deviations.append({"page": page.get("page", index), "kind": f"{kind}_geometry_shape_missing"})
+                continue
+            try:
+                left, top = int(shape.left), int(shape.top)
+                width, height = int(shape.width), int(shape.height)
+            except (AttributeError, TypeError, ValueError) as exc:
+                deviations.append({
+                    "page": page.get("page", index), "kind": f"{kind}_geometry_unavailable",
+                    "reason": str(exc),
+                })
+                continue
+            if left < 0 or top < 0 or width <= 0 or height <= 0 or left + width > slide_width or top + height > slide_height:
+                deviations.append({
+                    "page": page.get("page", index), "kind": f"{kind}_out_of_bounds",
+                    "bounds_emu": {"left": left, "top": top, "width": width, "height": height},
+                    "slide_size_emu": {"width": slide_width, "height": slide_height},
+                })
+    return deviations
+
+
 def _source_text(source):
     if isinstance(source, str):
         return source.strip()
@@ -557,6 +702,8 @@ def build_deck(outline_path, out_path, template_path=None, report_path=None, evi
                 })
             if actual["picture_count"] != page["inserted_image_count"]:
                 deviations.append({"page": page["page"], "kind": "image_count_after_reopen"})
+        # 用重开文件的真实 slide 尺寸检查本次正文/图片；模板背景和 layout/master 不参与。
+        deviations.extend(_content_geometry_deviations(reopened, expected))
         os.replace(temp, out_path)
     finally:
         if temp.exists():
@@ -579,6 +726,10 @@ def build_deck(outline_path, out_path, template_path=None, report_path=None, evi
         "notes_pages": sum(bool(slide["notes"].strip()) for slide in inspection["slides"]),
         "evidence_map": str(evidence_path.resolve()),
         "evidence_map_count": len(evidence),
+        "geometry_check": {
+            "scope": "saved slide body/inserted images only; template backgrounds/layouts/masters excluded",
+            "slide_size_emu": {"width": int(reopened.slide_width), "height": int(reopened.slide_height)},
+        },
         "deviations": deviations,
         "pages": expected,
     }
@@ -853,10 +1004,10 @@ def verify_artifacts(
             issues.append(f"以下页面缺备注：{missing}")
         repeated = [
             slide["index"] for slide in report["slides"]
-            if _normalized_text(slide.get("notes")) and _normalized_text(slide.get("notes")) == _normalized_text(slide.get("text"))
+            if _notes_repeat_visible_text(slide.get("notes", ""), str(slide.get("text", "")).splitlines())
         ]
         if repeated:
-            issues.append(f"以下页面备注完整重复页面文字：{repeated}")
+            issues.append(f"以下页面备注完整或不完整重复页面文字：{repeated}")
 
     pdf_report = None
     if pdf:

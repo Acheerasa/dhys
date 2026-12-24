@@ -123,7 +123,25 @@ python /skills/weekly-skill/scripts/finalize_audit.py \
 
 脚本仅用标准库检查：`case_id` 与常见 `output_contract` 必填字段；标签 id 无缺失/多余/重复，`corrected` 与给定文本逐字一致；目标语言及逐标签 `lang`；有来源的语言/非目标证据；`figures` 指向输出目录内实际存在、非空且格式与扩展名一致的图文件。失败时按报告修正；契约表示不被脚本识别时，仍须按原 `output_contract` 人工逐项核对并记录审计限制，不得删改契约字段迎合脚本。
 
-**脚本不读取图中文字或像素，不能证明实际渲染文字正确，也不能证明视觉无重叠、拥挤或遮挡。** Agent 仍须打开实际图，对照原图与给定文本逐标签检查，并检查语言版本、排版和非目标结构/颜色/指示关系；通过后才可将相应 `verification` 字段设为 `true`。`expected_labels.json` 只审计记录映射，不代替实际图面检查。
+**可选但实际的 SVG 源码文字核验**：交付 SVG 时，优先在目标 `<text>`/`<tspan>` 上写与 `label_map` 一致的 `data-label-id`。最小示例：
+
+```xml
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">
+  <text data-label-id="label1" x="4" y="24">μg/mL</text>
+</svg>
+```
+
+脚本优先关联 `data-label-id`，其次关联 `text`/`tspan` 的 `id`。没有这些 id 时不要猜顺序；只有映射确实已知时，才在对应 `figures` 项显式添加 `"svg_text_order": ["label1"]`（按 SVG 中 `<text>` 文档顺序一一对应），或 `"svg_text_map": {"label1": "text-node-id"}`（label id → 唯一 SVG 元素 id），二者不可同用。脚本串联映射节点的 `text`/`tspan` 内容并仅去首尾空白，要求 `corrected` 逐字连续存在，且 `label_map.original` 不在该 SVG 的任何可提取文字中残留；`original` 为空、与 `corrected` 相同或为其子串时不误判，`original_absent` 记 `null`。
+
+审计报告的 `svg_text_checked_labels` 是实际核验标签数，`svg_text_checks[]` 按图记录 `status`（`pass`/`fail`/`not_applicable`）、`labels[].matched_by`、`corrected_exact` 和 `original_absent`。通过后在 `result.json.evidence` 增加：
+
+```json
+{"type": "svg_text", "claim": "fig1.svg 的 label1 corrected 逐字存在，原错词未残留", "source": "finalize_audit.json#svg_text_checks"}
+```
+
+无明确映射或有歧义、没有可提取 `text`/`tspan`（包括合法的文字转曲 outline）时标 `not_applicable` 和具体 `reason`，不假报文字通过，也不要求把 outline 强制改回文字。PNG/JPEG/WebP 同样标 `not_applicable`，仍由 Agent 视觉/OCR 核对。`not_applicable` 本身不判图文件失败，但绝不代表文字准确通过；完成实际视觉复核后，可如实添加 `{"type":"visual_review","claim":"<实际复核结论>","source":"Agent 对照原图与实际输出图检查"}`。
+
+**脚本只核验上述 SVG 源码文字，不读取像素，不能证明实际渲染文字正确，也不能证明视觉无重叠、拥挤或遮挡。** Agent 仍须打开实际图，对照原图与给定文本逐标签检查，并检查语言版本、排版和非目标结构/颜色/指示关系；通过后才可将相应 `verification` 字段设为 `true`。`expected_labels.json` 与 SVG 源码核验均不代替实际图面检查，`visual_check_required` 始终为 `true`。
 
 ## 异常处理
 

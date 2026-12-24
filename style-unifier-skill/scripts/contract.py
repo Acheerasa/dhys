@@ -117,6 +117,15 @@ def parse_svg(path):
         "node_ids": node_ids,
         "object_counts": dict(Counter(el.attrib["data-object"] for el in elements if el.attrib.get("data-object"))),
         "object_assets": [(el.attrib.get("data-object"), el.attrib.get("data-asset")) for el in elements if el.attrib.get("data-object")],
+        "object_styles": [{
+            "object": el.attrib["data-object"],
+            "asset": el.attrib.get("data-asset"),
+            "palette_role": el.attrib.get("data-palette-role"),
+            "font_role": el.attrib.get("data-font-role"),
+            "fill": el.attrib.get("fill"),
+            "font_family": el.attrib.get("font-family"),
+            "font_size": el.attrib.get("font-size"),
+        } for el in elements if el.attrib.get("data-object")],
         "ids": ids,
         "hrefs": hrefs,
     }
@@ -304,6 +313,17 @@ class Audit:
             self.error("baseline_evidence", "figure %s baseline 需要 case_pointer、source_svg 或 evidence 定位" % fig.get("id"))
         return nodes, orientation, source, target
 
+    def role_reference(self, style, kind, role, location):
+        """Resolve a declared palette/font role; unknown references are hard errors."""
+        if not role or not isinstance(style, dict):
+            return None
+        section = "palette" if kind == "palette" else "font"
+        roles = style.get(section, {}).get("roles", {}) if isinstance(style.get(section), dict) else {}
+        if not isinstance(roles, dict) or role not in roles:
+            self.error("semantic_role_unknown", "%s 引用了不存在的 style.%s.roles.%s" % (location, section, role))
+            return None
+        return roles[role]
+
     def style_and_map(self):
         style_path = self.file(self.result.get("style_config"), self.output_dir, "style_config_missing", True)
         map_path = self.file(self.result.get("asset_map"), self.output_dir, "asset_map_missing", True)
@@ -314,7 +334,7 @@ class Audit:
             except (OSError, ValueError) as exc:
                 self.error("style_config_json", "style config 不是有效 JSON: %s" % exc)
             if isinstance(style, dict):
-                issues = _style_issues(style)
+                issues = style_issues(style)
                 for issue in issues:
                     self.error("style_config_invalid", issue)
                 self.report["style_config"] = {"path": style_path, "style_id": style.get("style_id")}
@@ -333,18 +353,76 @@ class Audit:
                 linked = _resolve(mapping["style_config"], os.path.dirname(map_path))
                 if os.path.normcase(linked) != os.path.normcase(style_path):
                     self.error("asset_map_style_link", "asset mapping 的 style_config 未指向交付的 style config")
+        style_roles = _style_roles(style.get("asset_map")) if isinstance(style, dict) else {}
+        for obj, roles in style_roles.items():
+            for kind, role in roles.items():
+                self.role_reference(style, kind, role, "style.asset_map.%s.roles" % obj)
         seen = set()
         for index, entry in enumerate(entries):
             obj, asset = entry.get("object"), entry.get("asset")
+            location = "asset_map.mapping[%d]" % index
             if not obj or obj in seen:
-                self.error("asset_map_object", "mapping[%d] object 为空或重复" % index)
+                self.error("asset_map_object", "%s object 为空或重复" % location)
                 continue
             seen.add(obj)
             canonical = self.asset_ref(asset, os.path.dirname(map_path), "asset_reference") if map_path else None
             stages = _stages(entry.get("stages"))
             if not stages:
                 self.error("asset_map_stages", "对象 %s 缺少 asset-to-stage 映射" % obj)
-            record = {"object": obj, "asset": asset, "canonical_asset": canonical, "stages": stages}
+            declared_roles, role_issues = _role_bindings(entry.get("roles"), location + ".roles")
+            for issue in role_issues:
+                self.error("semantic_role_invalid", issue)
+            for kind, role in declared_roles.items():
+                self.role_reference(style, kind, role, location + ".roles")
+            configured_roles = style_roles.get(obj, {})
+            for kind, role in declared_roles.items():
+                if kind in configured_roles and configured_roles[kind] != role:
+                    self.error("style_role_conflict", "%s.%s=%s 与 style.asset_map.%s.roles.%s=%s 不一致" %
+                               (location + ".roles", kind, role, obj, kind, configured_roles[kind]))
+            roles = dict(configured_roles)
+            roles.update(declared_roles)
+            exceptions = {}
+            raw_exceptions = entry.get("exceptions")
+            if raw_exceptions is not None and not isinstance(raw_exceptions, list):
+                self.error("asset_map_exception_invalid", "%s.exceptions 必须是数组" % location)
+                raw_exceptions = []
+            for exception_index, raw in enumerate(raw_exceptions or []):
+                exception_location = "%s.exceptions[%d]" % (location, exception_index)
+                if not isinstance(raw, dict):
+                    self.error("asset_map_exception_invalid", "%s 必须是对象" % exception_location)
+                    continue
+                unknown = sorted(set(raw) - {"stage", "asset", "roles", "reason"})
+                stage = raw.get("stage")
+                if unknown or not isinstance(stage, str) or not stage or not isinstance(raw.get("reason"), str) or not raw.get("reason").strip():
+                    self.error("asset_map_exception_invalid",
+                               "%s 只允许 stage/asset/roles/reason，且 stage 与非空 reason 必填" % exception_location)
+                    continue
+                if stage not in stages:
+                    self.error("asset_map_exception_invalid", "%s.stage=%s 不在对象 %s 的 stages 中" %
+                               (exception_location, stage, obj))
+                    continue
+                if stage in exceptions:
+                    self.error("asset_map_exception_invalid", "%s 与前一 exception 重复定义 stage=%s" %
+                               (exception_location, stage))
+                    continue
+                if "asset" not in raw and "roles" not in raw:
+                    self.error("asset_map_exception_invalid", "%s 必须至少覆盖 asset 或 roles" % exception_location)
+                    continue
+                exception_asset = raw.get("asset")
+                exception_canonical = None
+                if "asset" in raw:
+                    exception_canonical = self.asset_ref(exception_asset, os.path.dirname(map_path), "asset_exception_reference")
+                exception_roles, issues = _role_bindings(raw.get("roles"), exception_location + ".roles")
+                for issue in issues:
+                    self.error("semantic_role_invalid", issue)
+                if "asset" not in raw and not exception_roles:
+                    self.error("asset_map_exception_invalid", "%s.roles 必须至少覆盖一个有效 role" % exception_location)
+                for kind, role in exception_roles.items():
+                    self.role_reference(style, kind, role, exception_location + ".roles")
+                exceptions[stage] = {"asset": exception_asset, "canonical_asset": exception_canonical,
+                                     "roles": exception_roles, "reason": raw["reason"]}
+            record = {"object": obj, "asset": asset, "canonical_asset": canonical, "stages": stages,
+                      "roles": roles, "exceptions": exceptions}
             if self.report.get("asset_map"):
                 self.report["asset_map"]["entries"].append(record)
         if style and map_path:
@@ -444,14 +522,92 @@ class Audit:
                     self.error("asset_not_used", "%s/%s 已映射但 SVG 无 data-object 使用证据" % (fid, obj))
                 if fid in svg_cache:
                     svg_path, svg = svg_cache[fid]
-                    for used_obj, used_asset in svg["object_assets"]:
-                        if used_obj == obj:
-                            if not used_asset:
-                                self.error("asset_usage_unbound", "%s/%s 缺少 data-asset" % (fid, obj))
-                            elif entry["canonical_asset"]:
-                                used = self.asset_ref(used_asset, os.path.dirname(svg_path), "asset_usage_reference")
-                                if used and used != entry["canonical_asset"]:
-                                    self.error("asset_usage_mismatch", "%s/%s 实际 data-asset 与 mapping 不一致" % (fid, obj))
+                    exception = entry.get("exceptions", {}).get(fid, {})
+                    expected_asset = exception.get("canonical_asset") or entry["canonical_asset"]
+                    expected_roles = dict(entry.get("roles", {}))
+                    expected_roles.update(exception.get("roles", {}))
+                    usages = [item for item in svg["object_styles"] if item["object"] == obj]
+                    actual_assets = set()
+                    for occurrence, usage in enumerate(usages):
+                        used_asset = usage["asset"]
+                        location = "%s/%s[%d]" % (fid, obj, occurrence)
+                        if not used_asset:
+                            self.error("asset_usage_unbound", "%s 缺少 data-asset" % location)
+                        else:
+                            used = self.asset_ref(used_asset, os.path.dirname(svg_path), "asset_usage_reference")
+                            if used:
+                                actual_assets.add(used)
+                                if expected_asset and used != expected_asset:
+                                    self.error("asset_usage_mismatch",
+                                               "%s 实际 data-asset=%s 与该 stage 的 mapping/exception 期望 %s 不一致" %
+                                               (location, used_asset, exception.get("asset") or entry["asset"]))
+                    if len(actual_assets) > 1:
+                        self.error("asset_stage_conflict", "%s/%s 同一 stage 内出现多个 data-asset: %s" %
+                                   (fid, obj, sorted(actual_assets)))
+                    self._object_style(fid, obj, svg_path, style, usages, expected_roles)
+        self._cross_figure_roles(mappings, svg_cache)
+
+    def _cross_figure_roles(self, mappings, svg_cache):
+        """If SVGs opt into roles without a default binding, still detect cross-stage drift."""
+        for entry in mappings:
+            obj = entry["object"]
+            for kind in ("palette", "font"):
+                if entry.get("roles", {}).get(kind):
+                    continue  # the explicit default/exception path already checks every occurrence
+                observations = []
+                for fid in entry["stages"]:
+                    exception_roles = entry.get("exceptions", {}).get(fid, {}).get("roles", {})
+                    if kind in exception_roles or fid not in svg_cache:
+                        continue
+                    svg_path, svg = svg_cache[fid]
+                    for occurrence, usage in enumerate(item for item in svg["object_styles"] if item["object"] == obj):
+                        role = usage[kind + "_role"]
+                        if role:
+                            observations.append((fid, occurrence, role, svg_path))
+                if len({item[0] for item in observations}) > 1 and len({item[2] for item in observations}) > 1:
+                    detail = "; ".join("%s/%s[%d]=%s (%s)" % (fid, obj, occurrence, role, svg_path)
+                                       for fid, occurrence, role, svg_path in observations)
+                    self.error("cross_figure_role_conflict",
+                               "对象 %s 的 data-%s-role 跨 stage 不一致且未声明默认/exception: %s" %
+                               (obj, kind, detail))
+
+    def _object_style(self, fid, obj, svg_path, style, usages, expected_roles):
+        """Validate opted-in semantic roles and their concrete SVG values."""
+        observed = {"palette": set(), "font": set()}
+        for occurrence, usage in enumerate(usages):
+            location = "%s/%s[%d] (%s)" % (fid, obj, occurrence, svg_path)
+            for kind in ("palette", "font"):
+                actual_role = usage[kind + "_role"]
+                expected_role = expected_roles.get(kind)
+                if actual_role:
+                    observed[kind].add(actual_role)
+                if expected_role and not actual_role:
+                    self.error("semantic_role_missing", "%s 缺少 data-%s-role=%s" % (location, kind, expected_role))
+                elif expected_role and actual_role != expected_role:
+                    self.error("semantic_role_mismatch", "%s data-%s-role=%s，mapping/exception 期望 %s" %
+                               (location, kind, actual_role, expected_role))
+                role = actual_role or expected_role
+                definition = self.role_reference(style, kind, role, location) if role else None
+                if definition is None:
+                    continue
+                if kind == "palette":
+                    actual_fill = usage["fill"]
+                    if not isinstance(actual_fill, str) or actual_fill.upper() != str(definition).upper():
+                        self.error("palette_role_value_mismatch", "%s role=%s 要求 fill=%s，实际 fill=%r" %
+                                   (location, role, definition, actual_fill))
+                elif isinstance(definition, dict):
+                    expected_family = definition.get("family")
+                    expected_size = definition.get("size_pt")
+                    actual_size = _font_size_pt(usage["font_size"])
+                    if usage["font_family"] != expected_family or actual_size != expected_size:
+                        self.error("font_role_value_mismatch",
+                                   "%s role=%s 要求 font-family=%s/font-size=%spt，实际 %r/%r" %
+                                   (location, role, expected_family, expected_size,
+                                    usage["font_family"], usage["font_size"]))
+        for kind, values in observed.items():
+            if len(values) > 1:
+                self.error("semantic_role_stage_conflict", "%s/%s 同一 stage 的 data-%s-role 冲突: %s" %
+                           (fid, obj, kind, sorted(values)))
 
     def _hrefs(self, fid, svg_path, svg):
         for href in svg["hrefs"]:
@@ -561,29 +717,92 @@ def _object_counts(value):
     return {}
 
 
-def _style_issues(style):
+def style_issues(style):
+    """Validate the canonical style schema, including optional semantic roles."""
     issues = []
     for key in ("style_id", "source"):
         if not isinstance(style.get(key), str) or not style.get(key).strip():
             issues.append("style.%s 缺失" % key)
     palette = style.get("palette")
-    if not isinstance(palette, dict) or not palette.get("series"):
-        issues.append("style.palette.series 为空")
+    if not isinstance(palette, dict) or not isinstance(palette.get("series"), list) or not palette.get("series"):
+        issues.append("style.palette.series 为空或不是数组")
     else:
         for color in list(palette["series"]) + [palette.get("background"), palette.get("text")]:
             if color is not None and not HEX_RE.match(str(color)):
                 issues.append("非 6 位 hex 颜色: %s" % color)
+        palette_roles = palette.get("roles")
+        if palette_roles is not None:
+            if not isinstance(palette_roles, dict) or not palette_roles:
+                issues.append("style.palette.roles 若提供则必须是非空对象")
+            else:
+                for role, color in palette_roles.items():
+                    if not isinstance(role, str) or not role or not isinstance(color, str) or not HEX_RE.match(color):
+                        issues.append("style.palette.roles.%s 必须是非空 role 名对应 6 位 hex，实际 %r" % (role, color))
     font = style.get("font")
     if not isinstance(font, dict) or not font.get("family"):
         issues.append("style.font.family 缺失")
     elif any(not isinstance(font.get(key), (int, float)) or isinstance(font.get(key), bool) or font.get(key) <= 0
              for key in ("title_pt", "label_pt", "tick_pt")):
         issues.append("style.font 字号必须为正数")
+    if isinstance(font, dict) and font.get("roles") is not None:
+        font_roles = font.get("roles")
+        if not isinstance(font_roles, dict) or not font_roles:
+            issues.append("style.font.roles 若提供则必须是非空对象")
+        else:
+            for role, definition in font_roles.items():
+                if (not isinstance(role, str) or not role or not isinstance(definition, dict) or
+                        set(definition) != {"family", "size_pt"} or
+                        not isinstance(definition.get("family"), str) or not definition.get("family").strip() or
+                        not isinstance(definition.get("size_pt"), (int, float)) or
+                        isinstance(definition.get("size_pt"), bool) or definition.get("size_pt") <= 0):
+                    issues.append("style.font.roles.%s 必须只含非空 family 与正数 size_pt" % role)
     if not style.get("rules"):
         issues.append("style.rules 为空")
     if style.get("asset_map") in (None, {}, []):
         issues.append("style.asset_map 为空")
+    else:
+        raw_asset_map = style.get("asset_map")
+        if isinstance(raw_asset_map, dict) and all(isinstance(value, (str, dict)) for value in raw_asset_map.values()):
+            style_entries = [dict(value, object=key) if isinstance(value, dict) else {"object": key, "asset": value}
+                             for key, value in raw_asset_map.items()]
+        else:
+            style_entries = _mapping_entries(raw_asset_map)
+        for entry in style_entries:
+            _, role_issues = _role_bindings(entry.get("roles"), "style.asset_map.%s.roles" % entry.get("object"))
+            issues.extend(role_issues)
     return issues
+
+
+def _role_bindings(raw, location):
+    """Return canonical role bindings without inferring aliases or undeclared roles."""
+    if raw is None:
+        return {}, []
+    if not isinstance(raw, dict):
+        return {}, ["%s 必须是对象，键仅可为 palette/font" % location]
+    issues, roles = [], {}
+    for kind, role in raw.items():
+        if kind not in ("palette", "font") or not isinstance(role, str) or not role.strip():
+            issues.append("%s.%s 必须是 palette/font 下的非空 role 名" % (location, kind))
+        else:
+            roles[kind] = role
+    return roles, issues
+
+
+def _style_roles(raw):
+    if isinstance(raw, dict) and raw and all(isinstance(value, (str, dict)) for value in raw.values()):
+        entries = [dict(value, object=key) if isinstance(value, dict) else {"object": key, "asset": value}
+                   for key, value in raw.items()]
+    else:
+        entries = _mapping_entries(raw)
+    return {entry["object"]: _role_bindings(entry.get("roles"), "style.asset_map")[0]
+            for entry in entries if entry.get("object")}
+
+
+def _font_size_pt(value):
+    if not isinstance(value, str):
+        return None
+    match = re.match(r"^\s*(\d+(?:\.\d+)?)pt\s*$", value)
+    return float(match.group(1)) if match else None
 
 
 def _mapping_entries(mapping):
@@ -600,7 +819,9 @@ def _mapping_entries(mapping):
         if isinstance(item, dict):
             answer.append({"object": item.get("object", item.get("object_id", item.get("name"))),
                            "asset": item.get("asset", item.get("path", item.get("ref"))),
-                           "stages": item.get("stages")})
+                           "stages": item.get("stages"),
+                           "roles": item.get("roles"),
+                           "exceptions": item.get("exceptions")})
     return answer
 
 

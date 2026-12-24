@@ -199,6 +199,76 @@ class FinalizeAuditTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertTrue(any("扩展名" in error for error in report["errors"]))
 
+    def test_svg_text_exact_match_passes_with_explicit_mappings(self):
+        body = "Concentration <tspan>(μg/mL)</tspan>"
+        variants = (
+            (f'<text data-label-id="a">{body}</text>', {}),
+            (f'<text id="a">{body}</text>', {}),
+            (f"<text>{body}</text>", {"svg_text_order": ["a"]}),
+            (f'<text id="txt-a">{body}</text>', {"svg_text_map": {"a": "txt-a"}}),
+        )
+        for markup, mapping in variants:
+            with self.subTest(mapping=mapping or markup[:20]):
+                (self.output / "figure.svg").write_text(
+                    f'<svg xmlns="http://www.w3.org/2000/svg">{markup}</svg>', encoding="utf-8"
+                )
+                result = copy.deepcopy(self.result)
+                result["figures"][0].update(mapping)
+                report = self.audit(result)
+                self.assertTrue(report["ok"], report["errors"])
+                self.assertEqual(report["svg_text_checked_labels"], 1)
+                check = report["svg_text_checks"][0]
+                self.assertEqual(check["status"], "pass")
+                self.assertTrue(check["labels"][0]["corrected_exact"])
+                self.assertTrue(check["labels"][0]["original_absent"])
+
+    def test_svg_text_rejects_residual_original_typo(self):
+        (self.output / "figure.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg">'
+            '<text data-label-id="a">Concentration (μg/mL)</text><text>ug/ml</text></svg>',
+            encoding="utf-8",
+        )
+        report = self.audit()
+        self.assertFalse(report["ok"])
+        label = report["svg_text_checks"][0]["labels"][0]
+        self.assertTrue(label["corrected_exact"])
+        self.assertFalse(label["original_absent"])
+        self.assertTrue(any("原错词" in error for error in report["errors"]))
+
+    def test_svg_text_rejects_missing_corrected_text(self):
+        (self.output / "figure.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg">'
+            '<text data-label-id="a">Concentration</text></svg>', encoding="utf-8"
+        )
+        report = self.audit()
+        self.assertFalse(report["ok"])
+        label = report["svg_text_checks"][0]["labels"][0]
+        self.assertFalse(label["corrected_exact"])
+        self.assertTrue(any("未逐字包含" in error for error in report["errors"]))
+
+    def test_outlined_svg_is_not_applicable_and_needs_visual_review(self):
+        (self.output / "figure.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0L1 1"/></svg>', encoding="utf-8"
+        )
+        report = self.audit()
+        self.assertTrue(report["ok"], report["errors"])
+        check = report["svg_text_checks"][0]
+        self.assertEqual(check["status"], "not_applicable")
+        self.assertEqual(check["reason"], "no_extractable_text_maybe_outlined")
+        self.assertTrue(check["visual_review_required"])
+        self.assertTrue(report["visual_check_required"])
+
+    def test_png_is_not_applicable_and_needs_agent_visual_or_ocr(self):
+        (self.output / "figure.png").write_bytes(b"non-empty PNG placeholder")
+        result = copy.deepcopy(self.result)
+        result["figures"] = [{"path": "figure.png", "format": "PNG"}]
+        report = self.audit(result)
+        self.assertTrue(report["ok"], report["errors"])
+        check = report["svg_text_checks"][0]
+        self.assertEqual(check["status"], "not_applicable")
+        self.assertEqual(check["reason"], "raster_requires_agent_visual_or_ocr")
+        self.assertTrue(report["visual_check_required"])
+
     def test_rejects_contract_missing_field_and_case_id_mismatch(self):
         result = copy.deepcopy(self.result)
         del result["status"]

@@ -84,7 +84,7 @@ python /skills/weekly-skill/scripts/deck.py build outline.json \
 
 正文使用 `points` 字符串数组或 `body` 字符串/字符串数组，二选一。图片路径相对 outline 文件；只插入真实存在且可解析的图片并等比 contain，缺图记入 `deviations` 且 `ok=false`。可用真实 `layout` 名称或零基整数 `layout_index`，二选一；未指定时扫描真实标题/正文占位符，**不假定 layout[1]**。槽位不足才在页面实例补文本框，不改母版；无图时保留模板几何，有图时只调整正文/图片区域避免重叠。
 
-`build` 保存到临时文件后用 `python-pptx` 重开，逐页核对页数、标题、正文、图片数和 notes，再替换目标 PPTX。新页备注通过 `notes_slide` 实际创建并回读，不能因 `has_notes_slide=false` 而跳过。report 记录实际页数、notes 页数、证据映射路径、模板示例页删除数、布局选择和所有偏差。
+`build` 保存到临时文件后用 `python-pptx` 重开，逐页核对页数、标题、正文、图片数和 notes，再替换目标 PPTX；按真实 slide 尺寸检查本次正文/图片越界，模板背景及 layout/master 不纳入。新页备注通过 `notes_slide` 实际创建并回读，不能因 `has_notes_slide=false` 而跳过。report 记录实际页数、notes 页数、证据映射路径、模板示例页删除数、布局选择和所有偏差。
 
 `/app/work/paper.json` 只放从论文实际定位的清单，例如：
 
@@ -92,7 +92,7 @@ python /skills/weekly-skill/scripts/deck.py build outline.json \
 {"figures": ["图1", "图3"], "tables": ["表1"]}
 ```
 
-`check` 按 `(figure/table, 编号)` 核对，避免把图1与表1合并；正文出现但 `figure_refs` 未声明的引用会报错。
+`validate/check` 将仅“方法/结果/讨论/结论/Methods/Results”等栏目名判为需改成页级主张（明确 `role=cover/section` 可豁免）；备注只复制全部或部分页面文字会报错。`check` 按 `(figure/table, 编号)` 核对 points/body、`figure_refs` 与 `source.type/ref`，避免图表类型错位或正文引用未声明。
 
 ## 叙事骨架与页结构（保留的内容规则）
 
